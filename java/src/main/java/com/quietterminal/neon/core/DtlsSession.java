@@ -60,28 +60,35 @@ final class DtlsSession {
     }
 
     /**
-     * Process an incoming DTLS record.
+     * Process an incoming DTLS datagram. A single datagram may carry several DTLS
+     * records (e.g. mbedtls packs ClientKeyExchange + ChangeCipherSpec + Finished
+     * into one), and {@link SSLEngine#unwrap} consumes only one record per call, so
+     * this loops until the datagram is used up.
      *
-     * @param record   raw DTLS record bytes from the network
+     * @param datagram raw datagram bytes from the network
      * @param outbound receives any DTLS records that must be sent back to the peer
      *                 (handshake responses)
-     * @return decrypted application plaintext, or {@code null} if this record was
-     *         handshake traffic
+     * @return decrypted application plaintexts, one per application-data record,
+     *         in order; empty if the datagram carried only handshake traffic
      */
-    byte[] receive(byte[] record, List<byte[]> outbound) throws SSLException {
-        ByteBuffer src = ByteBuffer.wrap(record);
-        ByteBuffer dst = ByteBuffer.allocate(maxAppBufferSize());
+    List<byte[]> receive(byte[] datagram, List<byte[]> outbound) throws SSLException {
+        ByteBuffer src = ByteBuffer.wrap(datagram);
+        List<byte[]> plaintexts = new ArrayList<>(1);
+        while (src.hasRemaining()) {
+            ByteBuffer dst = ByteBuffer.allocate(maxAppBufferSize());
+            SSLEngineResult result = engine.unwrap(src, dst);
+            drainWrap(result.getHandshakeStatus(), outbound);
 
-        SSLEngineResult result = engine.unwrap(src, dst);
-        drainWrap(result.getHandshakeStatus(), outbound);
-
-        if (result.bytesProduced() > 0) {
-            dst.flip();
-            byte[] plaintext = new byte[dst.remaining()];
-            dst.get(plaintext);
-            return plaintext;
+            if (result.bytesProduced() > 0) {
+                dst.flip();
+                byte[] plaintext = new byte[dst.remaining()];
+                dst.get(plaintext);
+                plaintexts.add(plaintext);
+            }
+            if (result.bytesConsumed() == 0 || result.getStatus() == SSLEngineResult.Status.CLOSED)
+                break;
         }
-        return null;
+        return plaintexts;
     }
 
     /**

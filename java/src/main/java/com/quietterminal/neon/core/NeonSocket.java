@@ -14,6 +14,7 @@ import java.nio.channels.Selector;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.logging.Logger;
 
 /**
@@ -50,6 +51,12 @@ public final class NeonSocket implements Transport, AutoCloseable {
 
     private final ConcurrentHashMap<SocketAddress, DtlsSession> dtlsSessions = new ConcurrentHashMap<>();
     private volatile SSLContext serverDtlsContext;
+
+    /**
+     * Extra plaintexts decoded from a datagram that carried more than one
+     * application record.
+     */
+    private final ConcurrentLinkedQueue<Transport.ReceivedData> pendingReceived = new ConcurrentLinkedQueue<>();
 
     public NeonSocket(InetSocketAddress bindAddress, NeonConfig config) throws IOException {
         this.bufferSize = config.getBufferSize();
@@ -147,6 +154,10 @@ public final class NeonSocket implements Transport, AutoCloseable {
 
     @Override
     public Transport.ReceivedData receive() throws IOException {
+        Transport.ReceivedData queued = pendingReceived.poll();
+        if (queued != null)
+            return queued;
+
         long deadline = (blocking && timeoutMs > 0) ? System.currentTimeMillis() + timeoutMs : 0;
 
         while (true) {
@@ -177,16 +188,23 @@ public final class NeonSocket implements Transport, AutoCloseable {
                 byte[] bytes = new byte[received];
                 buf.get(bytes);
 
-                bytes = applyDtls(bytes, source);
-                if (bytes == null) {
+                List<byte[]> payloads = applyDtls(bytes, source);
+                Transport.ReceivedData first = null;
+                for (byte[] payload : payloads) {
+                    if (payload.length < PacketHeader.HEADER_SIZE)
+                        continue;
+                    Transport.ReceivedData data = new Transport.ReceivedData(payload, source);
+                    if (first == null)
+                        first = data;
+                    else
+                        pendingReceived.add(data);
+                }
+                if (first == null) {
                     if (blocking)
                         continue;
                     return null;
                 }
-
-                if (bytes.length < PacketHeader.HEADER_SIZE)
-                    return null;
-                return new Transport.ReceivedData(bytes, source);
+                return first;
             } finally {
                 buf.clear();
                 bufferPool.release(buf);
@@ -194,7 +212,7 @@ public final class NeonSocket implements Transport, AutoCloseable {
         }
     }
 
-    private byte[] applyDtls(byte[] bytes, SocketAddress source) throws IOException {
+    private List<byte[]> applyDtls(byte[] bytes, SocketAddress source) throws IOException {
         int first = bytes[0] & 0xFF;
         boolean isDtls12 = first >= 0x14 && first <= 0x17;
         boolean isDtlsRecord = isDtls12 || (first >= 0x20 && first <= 0x3F);
@@ -202,19 +220,19 @@ public final class NeonSocket implements Transport, AutoCloseable {
 
         if (session != null) {
             if (!isDtlsRecord)
-                return null;
+                return List.of();
             try {
                 List<byte[]> outbound = new ArrayList<>();
-                byte[] plaintext = session.receive(bytes, outbound);
+                List<byte[]> plaintexts = session.receive(bytes, outbound);
                 for (byte[] resp : outbound)
                     channel.send(ByteBuffer.wrap(resp), source);
-                if (!session.isReady() || plaintext == null)
-                    return null;
-                return plaintext;
+                if (!session.isReady())
+                    return List.of();
+                return plaintexts;
             } catch (SSLException e) {
                 logger.warning(() -> "DTLS session error from " + source + ": " + e.getMessage());
                 dtlsSessions.remove(source);
-                return null;
+                return List.of();
             }
         }
 
@@ -224,7 +242,7 @@ public final class NeonSocket implements Transport, AutoCloseable {
                 newSession = DtlsSession.forServer(serverDtlsContext);
             } catch (SSLException e) {
                 logger.warning(() -> "Failed to init DTLS server session for " + source + ": " + e.getMessage());
-                return null;
+                return List.of();
             }
             dtlsSessions.put(source, newSession);
             try {
@@ -236,13 +254,13 @@ public final class NeonSocket implements Transport, AutoCloseable {
                 logger.warning(() -> "DTLS handshake error from " + source + ": " + e.getMessage());
                 dtlsSessions.remove(source);
             }
-            return null;
+            return List.of();
         }
 
-        if (isDtlsRecord)
-            return null;
+        if (serverDtlsContext != null || isDtlsRecord)
+            return List.of();
 
-        return bytes;
+        return List.of(bytes);
     }
 
     public ReceivedNeonPacket receivePacket() throws IOException {

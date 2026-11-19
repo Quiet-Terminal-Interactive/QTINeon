@@ -4,6 +4,14 @@ All notable changes to QTI Neon are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] — 2026-11-19 (Java)
+
+### Fixed
+- DTLS: the relay now processes every record in an inbound datagram. Before, `SSLEngine` unwrapped only the first, so peers that pack several records into one datagram (such as mbedtls/Godot sending ClientKeyExchange + ChangeCipherSpec + Finished) never completed the handshake.
+
+### Security
+- DTLS: a relay with server DTLS enabled now drops plaintext UDP from sources without a DTLS session, instead of accepting it.
+
 ## [1.2.0] — 2026-10-25
 
 ### Added
