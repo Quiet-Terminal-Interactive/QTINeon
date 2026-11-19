@@ -44,6 +44,8 @@ public final class NeonSocket implements Transport, AutoCloseable {
 
     private final DatagramChannel channel;
     private final ByteBufferPool bufferPool;
+    private static final int SOCKET_RECEIVE_BUFFER_BYTES = 4 * 1024 * 1024;
+
     private final int bufferSize;
     private final boolean enforceBufferSize;
     private volatile boolean blocking = false;
@@ -64,7 +66,7 @@ public final class NeonSocket implements Transport, AutoCloseable {
         channel = DatagramChannel.open();
         channel.bind(bindAddress);
         channel.configureBlocking(false);
-        channel.setOption(StandardSocketOptions.SO_RCVBUF, bufferSize);
+        channel.setOption(StandardSocketOptions.SO_RCVBUF, SOCKET_RECEIVE_BUFFER_BYTES);
         bufferPool = new ByteBufferPool(bufferSize, config.getBufferPoolInitSize(), config.getBufferPoolMaxSize());
     }
 

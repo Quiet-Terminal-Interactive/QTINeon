@@ -4,6 +4,11 @@ All notable changes to QTI Neon are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.2] — 2026-11-19 (Java)
+
+### Fixed
+- `NeonSocket` no longer sets the OS receive buffer (`SO_RCVBUF`) to `bufferSize`. `bufferSize` is the maximum datagram size, so a relay with `bufferSize(1400)` got a receive queue of about two packets, and the OS silently dropped the rest whenever the receive loop slept. The receive buffer now requests 4 MiB (the OS may cap it, for example at `net.core.rmem_max` on Linux).
+
 ## [1.2.1] — 2026-11-19 (Java)
 
 ### Fixed
