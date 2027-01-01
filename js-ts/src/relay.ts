@@ -1,98 +1,115 @@
 import { NeonConfig } from "./_config";
-import { NeonSocket, Address, addressKey } from "./_socket";
-import { SessionManager } from "./_session";
+import { Lifecycle } from "./_lifecycle";
+import { log } from "./_log";
 import { RateLimiter } from "./_rate_limiter";
+import { Peer, SessionManager } from "./_session";
+import { Address, NeonSocket, addressKey } from "./_socket";
 import {
-  NeonPacket,
-  PacketType,
-  makePacket,
-  serializePacket,
-  isConnectRequest,
-  isConnectAccept,
-  isConnectDeny,
-  isHostRegister,
-  isReconnectRequest,
-  isDisconnectNotice,
   ConnectAcceptPayload,
   ConnectDenyPayload,
-  DisconnectNoticePayload,
+  ConnectRequestPayload,
+  HostRegisterPayload,
+  NeonPacket,
+  PacketType,
+  PingPayload,
+  ReconnectRequestPayload,
+  makePacket,
+  serializePacket,
 } from "./_protocol";
 
 interface PendingConnection {
-  sessionId: number;
-  requestedAt: number;
+  readonly sessionId: number;
+  readonly address: Address;
+  readonly requestedAtMs: number;
 }
 
 interface PendingReconnect {
-  sessionId: number;
-  clientId: number;
-  newAddress: Address;
-  requestedAt: number;
+  readonly sessionId: number;
+  readonly clientId: number;
+  readonly address: Address;
+  readonly requestedAtMs: number;
 }
 
-enum State {
-  CREATED = "CREATED",
-  RUNNING = "RUNNING",
-  STOPPED = "STOPPED",
+function reconnectKey(sessionId: number, clientId: number): string {
+  return `${sessionId}:${clientId}`;
 }
 
-export class NeonRelay {
-  private config: NeonConfig;
-  private socket: NeonSocket;
-  private sessionManager = new SessionManager();
-  private rateLimiters = new Map<string, RateLimiter>();
-  private pendingConnections = new Map<string, PendingConnection>();
-  private pendingBySession = new Map<number, Address[]>();
-  private pendingReconnects = new Map<string, PendingReconnect>();
-  private lastCleanup = Date.now();
-  private cleanupTimer: NodeJS.Timeout | null = null;
-  private state = State.CREATED;
+/**
+ * UDP relay server for the Neon multiplayer protocol.
+ *
+ * A relay routes packets between session hosts and clients. It manages session membership,
+ * enforces per-source rate limits, mediates the connect and reconnect handshakes, and evicts
+ * silent peers. It never interprets game packets. The exact behaviour is specified in
+ * ARCHITECTURE.md and is the same in every QTI Neon implementation.
+ *
+ * ```ts
+ * const relay = new NeonRelay("0.0.0.0", new NeonConfig());
+ * void relay.startAndRun(); // resolves when the relay stops
+ * // ... later ...
+ * await relay.stop();
+ * ```
+ *
+ * Subclasses can intercept packets by overriding {@link NeonRelay.onPacket} and reply with
+ * {@link NeonRelay.send}.
+ */
+export class NeonRelay extends Lifecycle {
+  private readonly config: NeonConfig;
+  private readonly socket: NeonSocket;
+  private readonly sessions = new SessionManager();
+  private readonly rateLimiters = new Map<string, RateLimiter>();
+  private readonly pendingConnections = new Map<string, PendingConnection>();
+  private readonly pendingBySession = new Map<number, Address[]>();
+  private readonly pendingReconnects = new Map<string, PendingReconnect>();
+  private lastCleanupMs = Date.now();
 
-  constructor(bindAddress: string, config?: NeonConfig) {
-    this.config = config ?? new NeonConfig();
-    const [host, portStr] = bindAddress.includes(":")
-      ? [bindAddress.slice(0, bindAddress.lastIndexOf(":")), bindAddress.slice(bindAddress.lastIndexOf(":") + 1)]
-      : [bindAddress, String(this.config.relayPort)];
-    this.socket = new NeonSocket({ address: host, port: parseInt(portStr, 10) }, this.config);
-    this.socket.on("packet", (pkt: NeonPacket, addr: Address) => this._onReceive(pkt, addr));
+  /**
+   * Creates a relay bound to `bindAddress` (an IP address or host name, e.g. `"0.0.0.0"`) on
+   * `config.relayPort`. A bind failure is reported by {@link NeonRelay.start}.
+   */
+  constructor(bindAddress: string, config: NeonConfig = new NeonConfig()) {
+    super();
+    this.config = config;
+    this.socket = new NeonSocket({ address: bindAddress, port: config.relayPort }, config);
+    this.socket.waitBound().catch(() => { });
   }
 
-  async start(): Promise<void> {
-    if (this.state !== State.CREATED) throw new Error(`Cannot start from state: ${this.state}`);
+  protected async doStart(): Promise<void> {
     await this.socket.waitBound();
-    if (this.config.isDtlsEnabled) {
-      this.socket.enableServerDtls(this.config.dtlsConfig!);
-    }
-    this.state = State.RUNNING;
-    this.cleanupTimer = setInterval(() => this._performCleanup(), this.config.relayCleanupIntervalMs);
-    if (this.cleanupTimer.unref) this.cleanupTimer.unref();
+    if (this.config.isDtlsEnabled) this.socket.enableServerDtls(this.config.dtlsConfig!);
+    log.info(`NeonRelay started on port ${this.socket.localAddress().port}`);
   }
 
-  async startAndRun(): Promise<void> {
-    await this.start();
-  }
-
-  stop(): void {
-    if (this.state !== State.RUNNING) throw new Error(`Cannot stop from state: ${this.state}`);
-    this.state = State.STOPPED;
-    if (this.cleanupTimer) {
-      clearInterval(this.cleanupTimer);
-      this.cleanupTimer = null;
-    }
+  protected async doStop(): Promise<void> {
     this.socket.close();
   }
 
-  get isRunning(): boolean {
-    return this.state === State.RUNNING;
+  /** Starts the relay and runs its loop. Resolves when the relay stops. */
+  async startAndRun(): Promise<void> {
+    await this.start();
+    await this.loop(
+      this.config.relayMainLoopSleepMs,
+      () => {
+        this.processPackets();
+        this.performCleanup(Date.now());
+      },
+      (e) => log.warn(`Unexpected error in relay loop; continuing: ${String(e)}`)
+    );
   }
 
+  /** Returns the local address the relay is bound to. */
   localAddress(): Address {
     return this.socket.localAddress();
   }
 
+  /** Stops the relay if it is running, otherwise just closes its socket. */
+  async close(): Promise<void> {
+    if (this.isRunning) await this.stop();
+    else this.socket.close();
+  }
+
   /**
-   * Called for every packet that passes rate limiting, before default handling.
-   * The default implementation does nothing.
+   * Called for every packet that passes rate limiting, before the relay's default handling. The
+   * default implementation does nothing.
    *
    * @returns `true` to consume the packet and skip default handling.
    */
@@ -100,230 +117,320 @@ export class NeonRelay {
     return false;
   }
 
-  /** Sends a packet to `dest`, encrypting via DTLS if a session exists. */
+  /** Sends a packet to `dest`, encrypting it if a DTLS session with that address exists. */
   protected send(packet: NeonPacket, dest: Address): void {
     this.socket.sendPacket(packet, dest);
   }
 
-  private _onReceive(pkt: NeonPacket, source: Address): void {
-    if (this.state !== State.RUNNING) return;
-
-    this.sessionManager.updateLastSeen(source);
-
-    const key = addressKey(source);
-    let limiter = this.rateLimiters.get(key);
-    if (!limiter) {
-      if (this.rateLimiters.size >= this.config.maxRateLimiters) {
-        return;
+  private processPackets(): void {
+    for (; ;) {
+      const received = this.socket.receivePacket();
+      if (!received) return;
+      const { packet, source } = received;
+      const now = Date.now();
+      const key = addressKey(source);
+      let limiter = this.rateLimiters.get(key);
+      if (!limiter) {
+        if (this.rateLimiters.size >= this.config.maxRateLimiters) {
+          log.debug(`Rate limiter capacity reached; packet discarded from ${key}`);
+          continue;
+        }
+        limiter = new RateLimiter(this.config.maxPacketsPerSecond, now);
+        this.rateLimiters.set(key, limiter);
       }
-      limiter = new RateLimiter(this.config.maxPacketsPerSecond);
-      this.rateLimiters.set(key, limiter);
-    }
-    if (!limiter.allowPacket()) return;
-
-    this._handlePacket(pkt, source);
-  }
-
-  private _handlePacket(pkt: NeonPacket, source: Address): void {
-    if (this.onPacket(pkt, source)) return;
-    const p = pkt.payload;
-    if (isHostRegister(p)) {
-      this._handleHostRegister(p.sessionId, p.hostToken, source);
-    } else if (isConnectRequest(p)) {
-      this._handleConnectRequest(p.sessionId, p, pkt.header, source);
-    } else if (isConnectAccept(p)) {
-      this._handleConnectAccept(p, pkt.header, source);
-    } else if (isConnectDeny(p)) {
-      this._handleConnectDeny(p, pkt.header, source);
-    } else if (isReconnectRequest(p)) {
-      this._handleReconnectRequest(p.sessionId, p.previousClientId, p, source);
-    } else if (isDisconnectNotice(p)) {
-      this._handleDisconnectNotice(source, pkt.header);
-    } else {
-      this._routePacket(pkt, source);
+      if (!limiter.allowPacket(now)) {
+        log.debug(`Rate limited: ${key}`);
+        continue;
+      }
+      this.sessions.touch(source, now);
+      this.handlePacket(packet, source, now);
     }
   }
 
-  private _handleHostRegister(sessionId: number, hostToken: bigint, source: Address): void {
-    if (sessionId <= 0) return;
-    this.sessionManager.registerHost(sessionId, source);
-    const accept: ConnectAcceptPayload = { clientId: 1, sessionId, token: hostToken };
-    this.socket.sendPacket(makePacket(PacketType.CONNECT_ACCEPT, 0, 0, 1, accept), source);
+  private handlePacket(packet: NeonPacket, source: Address, now: number): void {
+    if (this.onPacket(packet, source)) return;
+    const p = packet.payload;
+    switch (packet.header.packetType) {
+      case PacketType.HOST_REGISTER:
+        return this.handleHostRegister(p as HostRegisterPayload, source, now);
+      case PacketType.CONNECT_REQUEST:
+        return this.handleConnectRequest(p as ConnectRequestPayload, packet, source, now);
+      case PacketType.CONNECT_ACCEPT:
+        return this.handleConnectAccept(p as ConnectAcceptPayload, packet, source, now);
+      case PacketType.CONNECT_DENY:
+        return this.handleConnectDeny(p as ConnectDenyPayload, packet, source);
+      case PacketType.RECONNECT_REQUEST:
+        return this.handleReconnectRequest(p as ReconnectRequestPayload, packet, source, now);
+      case PacketType.DISCONNECT_NOTICE:
+        return this.handleDisconnectNotice(packet, source);
+      default:
+        return this.routePacket(packet, source);
+    }
   }
 
-  private _handleConnectRequest(
-    sessionId: number,
-    payload: NeonPacket["payload"],
-    header: NeonPacket["header"],
-    source: Address
-  ): void {
-    const host = this.sessionManager.getHost(sessionId);
-    if (!host) {
-      this._sendDeny(source, "Session not found");
+  private handleHostRegister(req: HostRegisterPayload, source: Address, now: number): void {
+    const sid = req.sessionId;
+    if (sid <= 0) {
+      log.warn(`Rejected HOST_REGISTER: invalid sessionId=${sid}`);
       return;
     }
-    if (this.sessionManager.getClientCount(sessionId) >= this.config.maxClientsPerSession) {
-      this._sendDeny(source, "Session full");
+    const existing = this.sessions.host(sid);
+    if (existing && addressKey(existing.address) !== addressKey(source)) {
+      this.sendDeny(source, "Session already exists");
+      return;
+    }
+    if (!existing) {
+      const other = this.sessions.peerAt(source);
+      if (other) this.removeMember(other, 0);
+      this.sessions.registerHost(sid, source, now);
+      log.info(`Host registered for session ${sid} from ${addressKey(source)}`);
+    }
+    this.socket.sendPacket(
+      makePacket(PacketType.CONNECT_ACCEPT, 0, 0, 1, { clientId: 1, sessionId: sid, token: req.hostToken }),
+      source
+    );
+  }
+
+  private handleConnectRequest(req: ConnectRequestPayload, packet: NeonPacket, source: Address, now: number): void {
+    if (this.isHostAddress(source)) return;
+    const sid = req.sessionId;
+    const host = this.sessions.host(sid);
+    if (!host) {
+      this.sendDeny(source, "Session not found");
+      return;
+    }
+    const key = addressKey(source);
+    if (this.pendingConnections.has(key)) return;
+    if (this.sessions.totalClients() >= this.config.maxTotalConnections) {
+      this.sendDeny(source, "Relay full");
+      return;
+    }
+    if (this.sessions.clientCount(sid) >= this.config.maxClientsPerSession) {
+      this.sendDeny(source, "Session full");
       return;
     }
     if (this.pendingConnections.size >= this.config.maxPendingConnections) {
-      this._sendDeny(source, "Relay busy");
+      this.sendDeny(source, "Relay busy");
       return;
     }
-
-    const key = addressKey(source);
-    this.pendingConnections.set(key, { sessionId, requestedAt: Date.now() });
-
-    let queue = this.pendingBySession.get(sessionId);
+    this.pendingConnections.set(key, { sessionId: sid, address: source, requestedAtMs: now });
+    let queue = this.pendingBySession.get(sid);
     if (!queue) {
       queue = [];
-      this.pendingBySession.set(sessionId, queue);
+      this.pendingBySession.set(sid, queue);
     }
     queue.push(source);
-
-    this.socket.sendPacket(
-      makePacket(PacketType.CONNECT_REQUEST, header.sequence, header.clientId, 1, payload),
-      host
-    );
+    this.socket.sendPacket(makePacket(PacketType.CONNECT_REQUEST, packet.header.sequence, 0, 1, req), host.address);
   }
 
-  private _handleConnectAccept(accept: ConnectAcceptPayload, header: NeonPacket["header"], source: Address): void {
-    const { clientId, sessionId } = accept;
+  private handleConnectAccept(accept: ConnectAcceptPayload, packet: NeonPacket, source: Address, now: number): void {
+    const sid = accept.sessionId;
+    const cid = accept.clientId;
+    const host = this.sessions.host(sid);
+    if (!host || addressKey(host.address) !== addressKey(source)) {
+      log.debug(`Ignoring CONNECT_ACCEPT from non-host ${addressKey(source)}`);
+      return;
+    }
+    if (cid < 2 || cid > 254) return;
+    const forward = makePacket(PacketType.CONNECT_ACCEPT, packet.header.sequence, 1, cid, accept);
 
-    if (clientId === 1) return;
-
-    const reconnectKey = `${sessionId}:${clientId}`;
-    const reconnect = this.pendingReconnects.get(reconnectKey);
+    const rkey = reconnectKey(sid, cid);
+    const reconnect = this.pendingReconnects.get(rkey);
     if (reconnect) {
-      this.pendingReconnects.delete(reconnectKey);
-      this.sessionManager.updatePeerAddress(sessionId, clientId, reconnect.newAddress);
-      this.socket.sendPacket(
-        makePacket(PacketType.CONNECT_ACCEPT, header.sequence, header.clientId, clientId, accept),
-        reconnect.newAddress
-      );
+      this.pendingReconnects.delete(rkey);
+      this.sessions.bind(sid, cid, reconnect.address, now);
+      this.socket.sendPacket(forward, reconnect.address);
+      log.info(`Reconnect confirmed: client ${cid} session ${sid}`);
       return;
     }
 
-    const queue = this.pendingBySession.get(sessionId);
-    const clientAddr = queue?.shift();
-    if (!clientAddr) return;
-    if (queue && queue.length === 0) this.pendingBySession.delete(sessionId);
-
-    this.pendingConnections.delete(addressKey(clientAddr));
-    this.sessionManager.registerPeer(sessionId, clientId, clientAddr);
-    this.socket.sendPacket(
-      makePacket(PacketType.CONNECT_ACCEPT, header.sequence, header.clientId, clientId, accept),
-      clientAddr
-    );
-  }
-
-  private _handleConnectDeny(deny: ConnectDenyPayload, header: NeonPacket["header"], source: Address): void {
-    const sessionId = this.sessionManager.getSessionForPeer(source);
-    if (sessionId === undefined) return;
-
-    const queue = this.pendingBySession.get(sessionId);
-    const clientAddr = queue?.shift();
-    if (!clientAddr) return;
-    if (queue && queue.length === 0) this.pendingBySession.delete(sessionId);
-
-    this.pendingConnections.delete(addressKey(clientAddr));
-    this.socket.sendPacket(
-      makePacket(PacketType.CONNECT_DENY, header.sequence, 1, 0, deny),
-      clientAddr
-    );
-  }
-
-  private _handleReconnectRequest(
-    sessionId: number,
-    previousClientId: number,
-    payload: NeonPacket["payload"],
-    source: Address
-  ): void {
-    const host = this.sessionManager.getHost(sessionId);
-    if (!host) {
-      this._sendDeny(source, "Session not found");
+    const clientAddr = this.popPending(sid);
+    if (!clientAddr) {
+      log.warn(`CONNECT_ACCEPT for session ${sid} but no pending clients`);
       return;
     }
-    const key = `${sessionId}:${previousClientId}`;
-    const newReconnect = !this.pendingReconnects.has(key);
-    if (newReconnect && this.pendingReconnects.size >= this.config.maxPendingConnections) {
-      this._sendDeny(source, "Relay busy");
-      return;
-    }
-    this.pendingReconnects.set(key, {
-      sessionId,
-      clientId: previousClientId,
-      newAddress: source,
-      requestedAt: Date.now(),
-    });
-    if (newReconnect) {
-      this.socket.sendPacket(makePacket(PacketType.RECONNECT_REQUEST, 0, previousClientId, 1, payload), host);
-    }
+    this.sessions.bind(sid, cid, clientAddr, now);
+    this.socket.sendPacket(forward, clientAddr);
+    log.info(`Client ${cid} joined session ${sid}`);
   }
 
-  private _handleDisconnectNotice(source: Address, header: NeonPacket["header"]): void {
-    const sessionId = this.sessionManager.getSessionForPeer(source);
-    if (sessionId !== undefined) {
-      const notice: DisconnectNoticePayload = { _tag: "disconnect" };
-      const raw = serializePacket(makePacket(PacketType.DISCONNECT_NOTICE, header.sequence, header.clientId, 0, notice));
-      for (const peer of this.sessionManager.getAllPeersExcept(sessionId, source)) {
-        this.socket.send(raw, peer);
+  private handleConnectDeny(deny: ConnectDenyPayload, packet: NeonPacket, source: Address): void {
+    const sender = this.sessions.peerAt(source);
+    if (!sender || !sender.isHost) return;
+    const sid = sender.sessionId;
+    const dest = packet.header.destinationId;
+    if (dest >= 2 && dest <= 254) {
+      const rkey = reconnectKey(sid, dest);
+      const reconnect = this.pendingReconnects.get(rkey);
+      if (reconnect) {
+        this.pendingReconnects.delete(rkey);
+        this.socket.sendPacket(
+          makePacket(PacketType.CONNECT_DENY, packet.header.sequence, 1, dest, deny),
+          reconnect.address
+        );
+        return;
       }
     }
-    this.sessionManager.removePeer(source);
-    this.pendingConnections.delete(addressKey(source));
-    this.rateLimiters.delete(addressKey(source));
+    const clientAddr = this.popPending(sid);
+    if (clientAddr) {
+      this.socket.sendPacket(makePacket(PacketType.CONNECT_DENY, packet.header.sequence, 1, 0, deny), clientAddr);
+    }
+  }
+
+  private handleReconnectRequest(req: ReconnectRequestPayload, packet: NeonPacket, source: Address, now: number): void {
+    if (this.isHostAddress(source)) return;
+    const sid = req.sessionId;
+    const host = this.sessions.host(sid);
+    if (!host) {
+      this.sendDeny(source, "Session not found");
+      return;
+    }
+    const rkey = reconnectKey(sid, req.previousClientId);
+    const isNew = !this.pendingReconnects.has(rkey);
+    if (isNew && this.pendingReconnects.size >= this.config.maxPendingConnections) {
+      this.sendDeny(source, "Relay busy");
+      return;
+    }
+    this.pendingReconnects.set(rkey, {
+      sessionId: sid,
+      clientId: req.previousClientId,
+      address: source,
+      requestedAtMs: now,
+    });
+    if (isNew) {
+      this.socket.sendPacket(
+        makePacket(PacketType.RECONNECT_REQUEST, packet.header.sequence, req.previousClientId, 1, req),
+        host.address
+      );
+    }
+  }
+
+  private handleDisconnectNotice(packet: NeonPacket, source: Address): void {
+    const peer = this.sessions.peerAt(source);
+    if (peer) this.removeMember(peer, packet.header.sequence);
+    const key = addressKey(source);
+    const pending = this.pendingConnections.get(key);
+    if (pending) {
+      this.pendingConnections.delete(key);
+      this.discardPending(pending.sessionId, key);
+    }
+    for (const [rkey, r] of [...this.pendingReconnects]) {
+      if (addressKey(r.address) === key) this.pendingReconnects.delete(rkey);
+    }
+    this.rateLimiters.delete(key);
     this.socket.removeDtlsSession(source);
   }
 
-  private _routePacket(pkt: NeonPacket, source: Address): void {
-    const sessionId = this.sessionManager.getSessionForPeer(source);
-    if (sessionId === undefined) return;
-
-    const destId = pkt.header.destinationId;
-    const raw = serializePacket(pkt);
-
-    if (destId === 0) {
-      for (const peer of this.sessionManager.getAllPeersExcept(sessionId, source)) {
-        this.socket.send(raw, peer);
+  private routePacket(packet: NeonPacket, source: Address): void {
+    const sender = this.sessions.peerAt(source);
+    if (!sender) {
+      log.debug(`Unroutable from ${addressKey(source)}: not in any session`);
+      return;
+    }
+    const { header } = packet;
+    if (header.clientId !== sender.clientId) {
+      log.debug(`Dropped packet with spoofed sender ID from ${addressKey(source)}`);
+      return;
+    }
+    if (
+      (header.packetType === PacketType.SESSION_CONFIG || header.packetType === PacketType.PACKET_TYPE_REGISTRY) &&
+      !sender.isHost
+    ) {
+      return;
+    }
+    if (header.packetType === PacketType.PING && header.destinationId === 0) {
+      const ping = packet.payload as PingPayload;
+      this.socket.sendPacket(
+        makePacket(PacketType.PONG, 0, 0, sender.clientId, { originalTimestamp: ping.timestamp }),
+        source
+      );
+      return;
+    }
+    const data = serializePacket(packet);
+    if (header.destinationId === 0) {
+      for (const member of this.sessions.members(sender.sessionId)) {
+        if (member !== sender) this.socket.send(data, member.address);
       }
+      return;
+    }
+    const dest = this.sessions.member(sender.sessionId, header.destinationId);
+    if (!dest || dest === sender) {
+      log.debug(`Unroutable from ${addressKey(source)}: destination ${header.destinationId} not found`);
+      return;
+    }
+    this.socket.send(data, dest.address);
+  }
+
+  /** Removes a member and tells the rest of its session; removing a host ends the session. */
+  private removeMember(peer: Peer, sequence: number): void {
+    const notice = serializePacket(
+      makePacket(PacketType.DISCONNECT_NOTICE, sequence, peer.clientId, 0, { _tag: "disconnect" })
+    );
+    const members = this.sessions.members(peer.sessionId);
+    if (peer.isHost) {
+      const sid = peer.sessionId;
+      this.sessions.removeSession(sid);
+      this.pendingBySession.delete(sid);
+      for (const [k, p] of [...this.pendingConnections]) if (p.sessionId === sid) this.pendingConnections.delete(k);
+      for (const [k, r] of [...this.pendingReconnects]) if (r.sessionId === sid) this.pendingReconnects.delete(k);
+      log.info(`Session ${sid} closed`);
     } else {
-      const dest = this.sessionManager.getPeerAddress(sessionId, destId);
-      if (dest) this.socket.send(raw, dest);
+      this.sessions.remove(peer);
+      log.info(`Client ${peer.clientId} left session ${peer.sessionId}`);
+    }
+    for (const member of members) {
+      if (member !== peer) this.socket.send(notice, member.address);
     }
   }
 
-  private _sendDeny(dest: Address, reason: string): void {
-    const p: ConnectDenyPayload = { reason };
-    this.socket.sendPacket(makePacket(PacketType.CONNECT_DENY, 0, 0, 0, p), dest);
+  private isHostAddress(address: Address): boolean {
+    return this.sessions.peerAt(address)?.isHost ?? false;
   }
 
-  private _performCleanup(): void {
-    if (this.state !== State.RUNNING) return;
-    this.sessionManager.removeStale(this.config.relayClientTimeoutMs);
+  private popPending(sessionId: number): Address | undefined {
+    const queue = this.pendingBySession.get(sessionId);
+    if (!queue || queue.length === 0) return undefined;
+    const addr = queue.shift()!;
+    if (queue.length === 0) this.pendingBySession.delete(sessionId);
+    this.pendingConnections.delete(addressKey(addr));
+    return addr;
+  }
 
-    const cutoff = Date.now() - this.config.relayClientTimeoutMs;
-    for (const [key, conn] of this.pendingConnections) {
-      if (conn.requestedAt < cutoff) {
+  private discardPending(sessionId: number, key: string): void {
+    const queue = this.pendingBySession.get(sessionId);
+    if (!queue) return;
+    const i = queue.findIndex((a) => addressKey(a) === key);
+    if (i >= 0) queue.splice(i, 1);
+    if (queue.length === 0) this.pendingBySession.delete(sessionId);
+  }
+
+  private sendDeny(dest: Address, reason: string): void {
+    this.socket.sendPacket(makePacket(PacketType.CONNECT_DENY, 0, 0, 0, { reason }), dest);
+  }
+
+  private performCleanup(now: number): void {
+    if (now - this.lastCleanupMs < this.config.relayCleanupIntervalMs) return;
+    this.lastCleanupMs = now;
+    const timeout = this.config.relayClientTimeoutMs;
+    this.socket.expireDtlsSessions(timeout);
+
+    for (const peer of this.sessions.stalePeers(now, timeout)) {
+      if (this.sessions.peerAt(peer.address) === peer) {
+        log.info(`Evicting silent ${peer.isHost ? "host" : `client ${peer.clientId}`} of session ${peer.sessionId}`);
+        this.removeMember(peer, 0);
+      }
+    }
+    for (const [key, p] of [...this.pendingConnections]) {
+      if (now - p.requestedAtMs > timeout) {
         this.pendingConnections.delete(key);
-        const queue = this.pendingBySession.get(conn.sessionId);
-        if (queue) {
-          const idx = queue.findIndex((a) => addressKey(a) === key);
-          if (idx >= 0) queue.splice(idx, 1);
-          if (queue.length === 0) this.pendingBySession.delete(conn.sessionId);
-        }
+        this.discardPending(p.sessionId, key);
       }
     }
-
-    for (const [key, rc] of this.pendingReconnects) {
-      if (rc.requestedAt < cutoff) this.pendingReconnects.delete(key);
+    for (const [key, r] of [...this.pendingReconnects]) {
+      if (now - r.requestedAtMs > timeout) this.pendingReconnects.delete(key);
     }
-
-    const now = Date.now();
-    for (const [k, v] of this.rateLimiters) {
-      if (now - v.lastAccess > this.config.relayClientTimeoutMs) {
-        this.rateLimiters.delete(k);
-      }
+    for (const [key, l] of [...this.rateLimiters]) {
+      if (now - l.lastAccessMs > timeout) this.rateLimiters.delete(key);
     }
   }
 }

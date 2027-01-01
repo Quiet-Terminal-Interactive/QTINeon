@@ -1,59 +1,101 @@
-## Tracks outbound packets that require acknowledgement from a single peer.
+## Tracks packets waiting for an ACK and decides when to resend them.
 ##
-## Used internally by [NeonHost] to track [code]SESSION_CONFIG[/code] delivery per client.
-## Call [method track] when a packet is sent, [method on_ack] when the ACK arrives,
-## and [method check] periodically to retransmit timed-out packets.
+## A tracked packet is resent each time [code]timeout_ms[/code] passes without an ACK; after
+## [code]max_retries[/code] resends, the next timeout reports it as failed. Safe to use from
+## several threads.
 
+var _timeout_ms: int
+var _max_retries: int
 var _pending: Dictionary = {}
+var _mutex := Mutex.new()
 
 
-## Registers a sent packet for ACK tracking.
-## [param sequence] The packet's sequence number.
-## [param packet_bytes] The full serialized packet, used for retransmission.
-func track(sequence: int, packet_bytes: PackedByteArray) -> void:
-	_pending[sequence] = {
-		"packet": packet_bytes,
-		"sent_at": Time.get_ticks_msec(),
-		"retries": 0,
-	}
+func _init(timeout_ms: int, max_retries: int) -> void:
+	_timeout_ms = timeout_ms
+	_max_retries = max_retries
 
 
-## Removes a sequence number from the pending set when its ACK is received.
-## [param sequence] The acknowledged sequence number.
-func on_ack(sequence: int) -> void:
+## Starts tracking [param data], the encoded packet with [param sequence] sent to [param destination].
+func track(sequence: int, destination: int, data: PackedByteArray, now_ms: int) -> void:
+	_mutex.lock()
 	_pending.erase(sequence)
+	_pending[sequence] = {"data": data, "destination": destination, "sent_at": now_ms, "retries": 0}
+	_mutex.unlock()
 
 
-## Returns [code]true[/code] if there are any unacknowledged packets.
-func has_pending() -> bool:
-	return not _pending.is_empty()
+## Stops tracking [param sequence]. Returns [code]true[/code] if it was tracked.
+func acknowledge(sequence: int) -> bool:
+	_mutex.lock()
+	var had := _pending.erase(sequence)
+	_mutex.unlock()
+	return had
 
 
-## Retransmits timed-out packets and removes those that have exceeded [param max_retries].
-##
-## Returns an [code]Array[/code] of sequence numbers that were dropped due to exhausted retries.
-## [param send_fn] A [code]Callable[/code] that accepts a [PackedByteArray] and sends it.
-## [param ack_timeout_ms] Milliseconds before a packet is considered timed out.
-## [param max_retries] Maximum retransmission attempts before dropping.
-func check(send_fn: Callable, ack_timeout_ms: int, max_retries: int) -> Array:
-	var now := Time.get_ticks_msec()
-	var failed: Array = []
-
+## Stops tracking every packet sent to [param destination].
+func forget_destination(destination: int) -> void:
+	_mutex.lock()
 	for seq in _pending.keys():
-		var entry: Dictionary = _pending[seq]
-		if now - entry["sent_at"] < ack_timeout_ms:
+		if _pending[seq]["destination"] == destination:
+			_pending.erase(seq)
+	_mutex.unlock()
+
+
+## Returns [code]{"resend": Array[PackedByteArray], "failed": Array[int]}[/code] in tracking order.
+func process(now_ms: int) -> Dictionary:
+	var resend: Array = []
+	var failed: Array = []
+	_mutex.lock()
+	for seq in _pending.keys():
+		var e: Dictionary = _pending[seq]
+		if now_ms - int(e["sent_at"]) < _timeout_ms:
 			continue
-		if entry["retries"] >= max_retries:
+		if int(e["retries"]) >= _max_retries:
 			failed.append(seq)
 			_pending.erase(seq)
 		else:
-			entry["retries"] += 1
-			entry["sent_at"] = now
-			send_fn.call(entry["packet"])
+			e["retries"] = int(e["retries"]) + 1
+			e["sent_at"] = now_ms
+			resend.append(e["data"])
+	_mutex.unlock()
+	return {"resend": resend, "failed": failed}
 
-	return failed
+
+## Returns [code]true[/code] if any packet is waiting for an ACK.
+func has_pending() -> bool:
+	_mutex.lock()
+	var any := not _pending.is_empty()
+	_mutex.unlock()
+	return any
 
 
-## Clears all tracked packets without sending any retransmissions.
-func clear() -> void:
-	_pending.clear()
+## Remembers the last [constant WINDOW] acknowledged sequences of each sender.
+class DuplicateFilter:
+	## How many sequence numbers are remembered per sender.
+	const WINDOW := 1024
+
+	var _windows: Dictionary = {}
+	var _mutex := Mutex.new()
+
+	## Records ([param sender], [param sequence]); returns [code]true[/code] the first time it is seen.
+	func first_time(sender: int, sequence: int) -> bool:
+		_mutex.lock()
+		if not _windows.has(sender):
+			_windows[sender] = {"seen": {}, "order": []}
+		var w: Dictionary = _windows[sender]
+		var seen: Dictionary = w["seen"]
+		if seen.has(sequence):
+			_mutex.unlock()
+			return false
+		seen[sequence] = true
+		var order: Array = w["order"]
+		order.append(sequence)
+		if order.size() > WINDOW:
+			seen.erase(order.pop_front())
+		_mutex.unlock()
+		return true
+
+	## Forgets everything recorded for [param sender].
+	func forget(sender: int) -> void:
+		_mutex.lock()
+		_windows.erase(sender)
+		_mutex.unlock()

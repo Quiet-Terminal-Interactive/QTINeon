@@ -1,310 +1,164 @@
-/**
- * NeonRelay unit tests using raw dgram sockets to simulate hosts and clients.
- */
-
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import * as dgram from "dgram";
+import { describe, it, expect, afterEach } from "vitest";
 import { NeonRelay } from "../src/relay";
-import { NeonConfig } from "../src/_config";
-import {
-  makePacket,
-  serializePacket,
-  parsePacket,
-  PacketType,
-  isConnectAccept,
-  isConnectDeny,
-  isConnectRequest,
-  ConnectAcceptPayload,
-  ConnectDenyPayload,
-  ConnectRequestPayload,
-  HostRegisterPayload,
-  DisconnectNoticePayload,
-} from "../src/_protocol";
+import { ConnectAcceptPayload, ConnectDenyPayload, GamePacketPayload, PacketType, PongPayload } from "../src/_protocol";
+import { RawPeer, testConfig, sleep } from "./helpers";
 
-function testConfig(): NeonConfig {
-  return new NeonConfig({
-    clientConnectionTimeoutMs: 2000,
-    relayCleanupIntervalMs: 60_000,
-    enforceBufferSize: false,
-  });
+let relay: NeonRelay;
+let peers: RawPeer[] = [];
+
+async function startRelay(overrides = {}): Promise<number> {
+  relay = new NeonRelay("127.0.0.1", testConfig(overrides));
+  void relay.startAndRun();
+  while (!relay.isRunning) await sleep(1);
+  return relay.localAddress().port;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
+async function peer(): Promise<RawPeer> {
+  const p = await new RawPeer().bind();
+  peers.push(p);
+  return p;
 }
 
-// ---------------------------------------------------------------------------
-// RawPeer: a dgram socket that sends/receives raw Neon packets
-// ---------------------------------------------------------------------------
+afterEach(async () => {
+  await relay?.close();
+  for (const p of peers) p.close();
+  peers = [];
+});
 
-class RawPeer {
-  private sock: dgram.Socket;
-  private _port = 0;
-  private relayAddr: { address: string; port: number } = { address: "127.0.0.1", port: 0 };
-  private received: ReturnType<typeof parsePacket>[] = [];
-  private waiters: Array<(pkt: ReturnType<typeof parsePacket>) => void> = [];
-
-  constructor() {
-    this.sock = dgram.createSocket("udp4");
-    this.sock.on("message", (msg) => {
-      try {
-        const pkt = parsePacket(msg);
-        const waiter = this.waiters.shift();
-        if (waiter) waiter(pkt);
-        else this.received.push(pkt);
-      } catch {
-        // ignore malformed
-      }
-    });
-  }
-
-  async bind(): Promise<void> {
-    await new Promise<void>((resolve) => this.sock.bind(0, "127.0.0.1", resolve));
-    this._port = (this.sock.address() as dgram.AddressInfo).port;
-  }
-
-  setRelayAddress(address: string, port: number): void {
-    this.relayAddr = { address, port };
-  }
-
-  send(pkt: ReturnType<typeof makePacket>): void {
-    const buf = serializePacket(pkt);
-    this.sock.send(buf, this.relayAddr.port, this.relayAddr.address);
-  }
-
-  waitForPacket(timeoutMs = 2000): Promise<ReturnType<typeof parsePacket>> {
-    return new Promise((resolve, reject) => {
-      const existing = this.received.shift();
-      if (existing) { resolve(existing); return; }
-      const timer = setTimeout(() => reject(new Error("Timeout waiting for packet")), timeoutMs);
-      this.waiters.push((pkt) => { clearTimeout(timer); resolve(pkt); });
-    });
-  }
-
-  get port(): number { return this._port; }
-
-  close(): void { try { this.sock.close(); } catch {} }
+async function registerHost(port: number, sid = 7): Promise<RawPeer> {
+  const host = await peer();
+  host.send(PacketType.HOST_REGISTER, 0, 1, 0, { sessionId: sid, hostToken: 5n }, port);
+  await host.expect(PacketType.CONNECT_ACCEPT);
+  return host;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
+async function join(port: number, host: RawPeer, cid: number, sid = 7, name = `p${cid}`): Promise<RawPeer> {
+  const c = await peer();
+  c.send(PacketType.CONNECT_REQUEST, 3, 0, 1, { clientVersion: 1, name, sessionId: sid, gameId: 0 }, port);
+  await host.expect(PacketType.CONNECT_REQUEST);
+  host.send(PacketType.CONNECT_ACCEPT, 4, 1, 0, { clientId: cid, sessionId: sid, token: 9n }, port);
+  await c.expect(PacketType.CONNECT_ACCEPT);
+  return c;
+}
 
-describe("relay: HOST_REGISTER → CONNECT_ACCEPT(clientId=1)", () => {
-  let relay: NeonRelay;
-  let host: RawPeer;
-
-  beforeEach(async () => {
-    relay = new NeonRelay("127.0.0.1:0", testConfig());
-    await relay.start();
-    host = new RawPeer();
-    await host.bind();
-    host.setRelayAddress("127.0.0.1", relay.localAddress().port);
+describe("NeonRelay", () => {
+  it("accepts HOST_REGISTER with header (0, 0, 1)", async () => {
+    const port = await startRelay();
+    const host = await peer();
+    host.send(PacketType.HOST_REGISTER, 9, 1, 0, { sessionId: 7, hostToken: 5n }, port);
+    const { pkt } = await host.expect(PacketType.CONNECT_ACCEPT);
+    expect(pkt.header).toMatchObject({ sequence: 0, clientId: 0, destinationId: 1 });
+    expect(pkt.payload).toEqual({ clientId: 1, sessionId: 7, token: 5n });
   });
 
-  afterEach(() => {
-    if (relay.isRunning) relay.stop();
-    host.close();
+  it("denies a second host for an existing session", async () => {
+    const port = await startRelay();
+    await registerHost(port);
+    const other = await peer();
+    other.send(PacketType.HOST_REGISTER, 0, 1, 0, { sessionId: 7, hostToken: 1n }, port);
+    const { pkt } = await other.expect(PacketType.CONNECT_DENY);
+    expect((pkt.payload as ConnectDenyPayload).reason).toBe("Session already exists");
   });
 
-  it("relay acknowledges HOST_REGISTER with CONNECT_ACCEPT(clientId=1)", async () => {
-    const payload: HostRegisterPayload = { sessionId: 42, hostToken: BigInt("0xaabbccddaabbccdd") };
-    host.send(makePacket(PacketType.HOST_REGISTER, 0, 1, 0, payload));
-
-    const resp = await host.waitForPacket();
-    expect(isConnectAccept(resp.payload)).toBe(true);
-    expect((resp.payload as ConnectAcceptPayload).clientId).toBe(1);
-    expect((resp.payload as ConnectAcceptPayload).sessionId).toBe(42);
-  });
-});
-
-describe("relay: CONNECT_REQUEST flow", () => {
-  let relay: NeonRelay;
-  let hostPeer: RawPeer;
-  let clientPeer: RawPeer;
-
-  beforeEach(async () => {
-    relay = new NeonRelay("127.0.0.1:0", testConfig());
-    await relay.start();
-    hostPeer = new RawPeer();
-    clientPeer = new RawPeer();
-    await hostPeer.bind();
-    await clientPeer.bind();
-    hostPeer.setRelayAddress("127.0.0.1", relay.localAddress().port);
-    clientPeer.setRelayAddress("127.0.0.1", relay.localAddress().port);
-
-    // Register host
-    const regPkt: HostRegisterPayload = { sessionId: 55, hostToken: 1n };
-    hostPeer.send(makePacket(PacketType.HOST_REGISTER, 0, 1, 0, regPkt));
-    await hostPeer.waitForPacket(); // discard HOST ACK
+  it("denies CONNECT_REQUEST for an unknown session", async () => {
+    const port = await startRelay();
+    const c = await peer();
+    c.send(PacketType.CONNECT_REQUEST, 0, 0, 1, { clientVersion: 1, name: "a", sessionId: 99, gameId: 0 }, port);
+    const { pkt } = await c.expect(PacketType.CONNECT_DENY);
+    expect(pkt.header).toMatchObject({ sequence: 0, clientId: 0, destinationId: 0 });
+    expect((pkt.payload as ConnectDenyPayload).reason).toBe("Session not found");
   });
 
-  afterEach(() => {
-    if (relay.isRunning) relay.stop();
-    hostPeer.close();
-    clientPeer.close();
+  it("forwards the connect handshake with the documented headers", async () => {
+    const port = await startRelay();
+    const host = await registerHost(port);
+    const c = await peer();
+    c.send(PacketType.CONNECT_REQUEST, 3, 0, 1, { clientVersion: 1, name: "a", sessionId: 7, gameId: 0 }, port);
+    const req = await host.expect(PacketType.CONNECT_REQUEST);
+    expect(req.pkt.header).toMatchObject({ sequence: 3, clientId: 0, destinationId: 1 });
+    host.send(PacketType.CONNECT_ACCEPT, 4, 1, 0, { clientId: 2, sessionId: 7, token: 9n }, port);
+    const acc = await c.expect(PacketType.CONNECT_ACCEPT);
+    expect(acc.pkt.header).toMatchObject({ sequence: 4, clientId: 1, destinationId: 2 });
+    expect((acc.pkt.payload as ConnectAcceptPayload).clientId).toBe(2);
   });
 
-  it("relay forwards CONNECT_REQUEST to host", async () => {
-    const req: ConnectRequestPayload = { clientVersion: 1, name: "player1", sessionId: 55, gameId: 0 };
-    clientPeer.send(makePacket(PacketType.CONNECT_REQUEST, 0, 0, 1, req));
-
-    const forwarded = await hostPeer.waitForPacket();
-    expect(isConnectRequest(forwarded.payload)).toBe(true);
-    expect((forwarded.payload as ConnectRequestPayload).name).toBe("player1");
+  it("delivers a host's CONNECT_DENY to the pending client", async () => {
+    const port = await startRelay();
+    const host = await registerHost(port);
+    const c = await peer();
+    c.send(PacketType.CONNECT_REQUEST, 0, 0, 1, { clientVersion: 1, name: "a", sessionId: 7, gameId: 0 }, port);
+    await host.expect(PacketType.CONNECT_REQUEST);
+    host.send(PacketType.CONNECT_DENY, 6, 1, 0, { reason: "Name taken" }, port);
+    const { pkt } = await c.expect(PacketType.CONNECT_DENY);
+    expect(pkt.header).toMatchObject({ sequence: 6, clientId: 1, destinationId: 0 });
+    expect((pkt.payload as ConnectDenyPayload).reason).toBe("Name taken");
   });
 
-  it("relay forwards CONNECT_ACCEPT from host to waiting client", async () => {
-    const req: ConnectRequestPayload = { clientVersion: 1, name: "player1", sessionId: 55, gameId: 0 };
-    clientPeer.send(makePacket(PacketType.CONNECT_REQUEST, 0, 0, 1, req));
-    await hostPeer.waitForPacket(); // forward
-
-    // Host sends CONNECT_ACCEPT
-    const accept: ConnectAcceptPayload = { clientId: 2, sessionId: 55, token: 0xdeadbeefn };
-    hostPeer.send(makePacket(PacketType.CONNECT_ACCEPT, 0, 1, 0, accept));
-
-    const clientResp = await clientPeer.waitForPacket(2000);
-    expect(isConnectAccept(clientResp.payload)).toBe(true);
-    expect((clientResp.payload as ConnectAcceptPayload).clientId).toBe(2);
+  it("ignores CONNECT_ACCEPT from anyone but the host", async () => {
+    const port = await startRelay();
+    const host = await registerHost(port);
+    const c = await peer();
+    c.send(PacketType.CONNECT_REQUEST, 0, 0, 1, { clientVersion: 1, name: "a", sessionId: 7, gameId: 0 }, port);
+    await host.expect(PacketType.CONNECT_REQUEST);
+    const intruder = await peer();
+    intruder.send(PacketType.CONNECT_ACCEPT, 0, 1, 0, { clientId: 2, sessionId: 7, token: 1n }, port);
+    expect(await c.expectNone(PacketType.CONNECT_ACCEPT)).toBe(true);
   });
 
-  it("relay sends CONNECT_DENY when session not found", async () => {
-    const req: ConnectRequestPayload = { clientVersion: 1, name: "lost", sessionId: 9999, gameId: 0 };
-    clientPeer.send(makePacket(PacketType.CONNECT_REQUEST, 0, 0, 1, req));
-
-    const resp = await clientPeer.waitForPacket(2000);
-    expect(isConnectDeny(resp.payload)).toBe(true);
-    expect((resp.payload as ConnectDenyPayload).reason).toMatch(/session/i);
-  });
-});
-
-describe("relay: packet routing", () => {
-  let relay: NeonRelay;
-  let hostPeer: RawPeer;
-  let c1: RawPeer;
-  let c2: RawPeer;
-
-  beforeEach(async () => {
-    relay = new NeonRelay("127.0.0.1:0", testConfig());
-    await relay.start();
-    hostPeer = new RawPeer();
-    c1 = new RawPeer();
-    c2 = new RawPeer();
-    await hostPeer.bind();
-    await c1.bind();
-    await c2.bind();
-
-    const rp = relay.localAddress().port;
-    hostPeer.setRelayAddress("127.0.0.1", rp);
-    c1.setRelayAddress("127.0.0.1", rp);
-    c2.setRelayAddress("127.0.0.1", rp);
-
-    // Register host
-    const regPkt: HostRegisterPayload = { sessionId: 77, hostToken: 1n };
-    hostPeer.send(makePacket(PacketType.HOST_REGISTER, 0, 1, 0, regPkt));
-    await hostPeer.waitForPacket();
-
-    // Connect c1
-    const req1: ConnectRequestPayload = { clientVersion: 1, name: "c1", sessionId: 77, gameId: 0 };
-    c1.send(makePacket(PacketType.CONNECT_REQUEST, 0, 0, 1, req1));
-    await hostPeer.waitForPacket(); // forward
-    const accept1: ConnectAcceptPayload = { clientId: 2, sessionId: 77, token: 10n };
-    hostPeer.send(makePacket(PacketType.CONNECT_ACCEPT, 0, 1, 0, accept1));
-    await c1.waitForPacket();
-
-    // Connect c2
-    const req2: ConnectRequestPayload = { clientVersion: 1, name: "c2", sessionId: 77, gameId: 0 };
-    c2.send(makePacket(PacketType.CONNECT_REQUEST, 0, 0, 1, req2));
-    await hostPeer.waitForPacket();
-    const accept2: ConnectAcceptPayload = { clientId: 3, sessionId: 77, token: 20n };
-    hostPeer.send(makePacket(PacketType.CONNECT_ACCEPT, 0, 1, 0, accept2));
-    await c2.waitForPacket();
+  it("routes unicast and broadcast, and drops spoofed senders", async () => {
+    const port = await startRelay();
+    const host = await registerHost(port);
+    const a = await join(port, host, 2);
+    const b = await join(port, host, 3);
+    a.send(0x20, 1, 2, 3, { rawByte: 0x20, payload: Buffer.from([1]) }, port);
+    const uni = await b.expect(0x20);
+    expect((uni.pkt.payload as GamePacketPayload).payload).toEqual(Buffer.from([1]));
+    a.send(0x21, 2, 2, 0, { rawByte: 0x21, payload: Buffer.from([2]) }, port);
+    await b.expect(0x21);
+    await host.expect(0x21);
+    expect(await a.expectNone(0x21)).toBe(true);
+    a.send(0x22, 3, 3, 1, { rawByte: 0x22, payload: Buffer.alloc(0) }, port);
+    expect(await host.expectNone(0x22)).toBe(true);
   });
 
-  afterEach(() => {
-    if (relay.isRunning) relay.stop();
-    hostPeer.close();
-    c1.close();
-    c2.close();
+  it("answers a dest-0 PING itself", async () => {
+    const port = await startRelay();
+    const host = await registerHost(port);
+    host.send(PacketType.PING, 8, 1, 0, { timestamp: 42n }, port);
+    const { pkt } = await host.expect(PacketType.PONG);
+    expect(pkt.header).toMatchObject({ sequence: 0, clientId: 0, destinationId: 1 });
+    expect((pkt.payload as PongPayload).originalTimestamp).toBe(42n);
   });
 
-  it("unicast: c1 sends to c2 (destId=3), c2 receives it", async () => {
-    const gamePkt = makePacket(0x10, 5, 2, 3, { rawByte: 0x10, payload: Buffer.from([0xAB]) });
-    c1.send(gamePkt);
-
-    const received = await c2.waitForPacket(1500);
-    expect(received.header.packetType).toBe(0x10);
-    expect(received.header.clientId).toBe(2);
-    expect(received.header.destinationId).toBe(3);
+  it("notifies the session when a client leaves and ends it when the host leaves", async () => {
+    const port = await startRelay();
+    const host = await registerHost(port);
+    const a = await join(port, host, 2);
+    const b = await join(port, host, 3);
+    a.send(PacketType.DISCONNECT_NOTICE, 5, 2, 0, { _tag: "disconnect" }, port);
+    const left = await host.expect(PacketType.DISCONNECT_NOTICE);
+    expect(left.pkt.header).toMatchObject({ sequence: 5, clientId: 2, destinationId: 0 });
+    await b.expect(PacketType.DISCONNECT_NOTICE);
+    host.send(PacketType.DISCONNECT_NOTICE, 6, 1, 0, { _tag: "disconnect" }, port);
+    const ended = await b.expect(PacketType.DISCONNECT_NOTICE);
+    expect(ended.pkt.header.clientId).toBe(1);
+    const c = await peer();
+    c.send(PacketType.CONNECT_REQUEST, 0, 0, 1, { clientVersion: 1, name: "x", sessionId: 7, gameId: 0 }, port);
+    expect(((await c.expect(PacketType.CONNECT_DENY)).pkt.payload as ConnectDenyPayload).reason).toBe(
+      "Session not found"
+    );
   });
 
-  it("broadcast: c1 sends to destId=0, both host and c2 receive it", async () => {
-    const gamePkt = makePacket(0x11, 6, 2, 0, { rawByte: 0x11, payload: Buffer.from([0xFF]) });
-    c1.send(gamePkt);
-
-    const fromC2 = await c2.waitForPacket(1500);
-    const fromHost = await hostPeer.waitForPacket(1500);
-    expect(fromC2.header.packetType).toBe(0x11);
-    expect(fromHost.header.packetType).toBe(0x11);
-  });
-
-  it("relay does not echo broadcast back to sender", async () => {
-    // c1 broadcasts; c1 should NOT receive its own packet
-    let c1GotEcho = false;
-    const original = c1["waitForPacket"].bind(c1);
-    const gamePkt = makePacket(0x12, 7, 2, 0, { rawByte: 0x12, payload: Buffer.from([0x01]) });
-    c1.send(gamePkt);
-
-    // Wait for others to receive it
-    await c2.waitForPacket(1000);
-    await hostPeer.waitForPacket(1000);
-
-    // c1 should NOT have received anything
-    const c1Internal = c1 as unknown as { received: unknown[] };
-    expect(c1Internal.received.length).toBe(0);
-  });
-});
-
-describe("relay: disconnect handling", () => {
-  let relay: NeonRelay;
-  let hostPeer: RawPeer;
-  let c1: RawPeer;
-
-  beforeEach(async () => {
-    relay = new NeonRelay("127.0.0.1:0", testConfig());
-    await relay.start();
-    hostPeer = new RawPeer();
-    c1 = new RawPeer();
-    await hostPeer.bind();
-    await c1.bind();
-
-    const rp = relay.localAddress().port;
-    hostPeer.setRelayAddress("127.0.0.1", rp);
-    c1.setRelayAddress("127.0.0.1", rp);
-
-    const regPkt: HostRegisterPayload = { sessionId: 88, hostToken: 1n };
-    hostPeer.send(makePacket(PacketType.HOST_REGISTER, 0, 1, 0, regPkt));
-    await hostPeer.waitForPacket();
-
-    const req: ConnectRequestPayload = { clientVersion: 1, name: "leaving", sessionId: 88, gameId: 0 };
-    c1.send(makePacket(PacketType.CONNECT_REQUEST, 0, 0, 1, req));
-    await hostPeer.waitForPacket();
-    const accept: ConnectAcceptPayload = { clientId: 2, sessionId: 88, token: 1n };
-    hostPeer.send(makePacket(PacketType.CONNECT_ACCEPT, 0, 1, 0, accept));
-    await c1.waitForPacket();
-  });
-
-  afterEach(() => {
-    if (relay.isRunning) relay.stop();
-    hostPeer.close();
-    c1.close();
-  });
-
-  it("relay broadcasts DISCONNECT_NOTICE when a peer disconnects", async () => {
-    const notice: DisconnectNoticePayload = { _tag: "disconnect" };
-    c1.send(makePacket(PacketType.DISCONNECT_NOTICE, 0, 2, 0, notice));
-
-    const relayed = await hostPeer.waitForPacket(1500);
-    expect(relayed.header.packetType).toBe(PacketType.DISCONNECT_NOTICE);
+  it("evicts silent peers", async () => {
+    const port = await startRelay({ relayCleanupIntervalMs: 20, relayClientTimeoutMs: 150 });
+    const host = await registerHost(port);
+    await join(port, host, 2);
+    const keepAlive = setInterval(() => host.send(PacketType.PING, 0, 1, 0, { timestamp: 1n }, port), 30);
+    try {
+      const { pkt } = await host.expect(PacketType.DISCONNECT_NOTICE, 2000);
+      expect(pkt.header.clientId).toBe(2);
+    } finally {
+      clearInterval(keepAlive);
+    }
   });
 });

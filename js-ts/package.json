@@ -1,6 +1,6 @@
 {
   "name": "qti-neon",
-  "version": "1.2.0",
+  "version": "2.0.0",
   "description": "Minimal, game-agnostic, relay-based UDP multiplayer protocol library",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -29,6 +29,6 @@
     "vitest": "^2.0.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   }
 }

@@ -3,6 +3,7 @@ package qtineon
 import (
 	"encoding/binary"
 	"fmt"
+	"unicode/utf8"
 )
 
 // MAGIC is the wire magic bytes 0x4E 0x45 ("NE").
@@ -11,22 +12,58 @@ const MAGIC uint16 = 0x4E45
 // VERSION is the current protocol version byte.
 const VERSION uint8 = 0x01
 
+// LibraryVersion is the version of this QTI Neon implementation.
+const LibraryVersion = "2.0.0"
+
 // HeaderSize is the fixed byte length of every packet header.
 const HeaderSize = 8
 
 const (
-	maxNameLength        = 64
-	maxDescriptionLength = 256
-	maxPacketCount       = 100
+	// MaxNameLength is the maximum UTF-8 byte length of a player name or packet type name.
+	MaxNameLength = 64
+	// MaxReasonLength is the maximum UTF-8 byte length of a ConnectDeny reason.
+	MaxReasonLength = 256
+	// MaxDescriptionLength is the maximum UTF-8 byte length of a packet type description.
+	MaxDescriptionLength = 255
+	// MaxEntryCount is the maximum number of PacketTypeRegistry entries, and of Ack sequences.
+	MaxEntryCount = 100
 )
 
-// signed16 interprets n (0-65535) as a signed 16-bit integer, matching the Python/Java sequence-wraparound comparison semantics.
-func signed16(n int) int16 {
-	n &= 0xFFFF
-	if n >= 0x8000 {
-		n -= 0x10000
+// IsValidName reports whether name is acceptable as a player name: 1-64 UTF-8 bytes, valid UTF-8, no control characters (below U+0020, or U+007F) and no leading or trailing space.
+func IsValidName(name string) bool {
+	if len(name) == 0 || len(name) > MaxNameLength || !utf8.ValidString(name) {
+		return false
 	}
-	return int16(n)
+	for _, r := range name {
+		if r < 0x20 || r == 0x7F {
+			return false
+		}
+	}
+	return name[0] != ' ' && name[len(name)-1] != ' '
+}
+
+func encodeString(s string, min, max int, what string) ([]byte, error) {
+	if !utf8.ValidString(s) {
+		return nil, fmt.Errorf("%s is not valid UTF-8", what)
+	}
+	if len(s) < min || len(s) > max {
+		return nil, fmt.Errorf("%s must be %d-%d UTF-8 bytes, got %d", what, min, max, len(s))
+	}
+	return []byte(s), nil
+}
+
+func decodeString(b []byte, what string) (string, error) {
+	if !utf8.Valid(b) {
+		return "", fmt.Errorf("%s is not valid UTF-8", what)
+	}
+	return string(b), nil
+}
+
+func requireCount(count int, what string) error {
+	if count > MaxEntryCount {
+		return fmt.Errorf("too many %s: %d", what, count)
+	}
+	return nil
 }
 
 // PacketType identifies the kind of payload a packet carries.
@@ -123,6 +160,9 @@ func UnmarshalPacketHeader(data []byte) (PacketHeader, error) {
 	if h.Magic != MAGIC {
 		return PacketHeader{}, fmt.Errorf("invalid magic: 0x%04x", h.Magic)
 	}
+	if h.Version != VERSION {
+		return PacketHeader{}, fmt.Errorf("unsupported protocol version: %d", h.Version)
+	}
 	return h, nil
 }
 
@@ -142,7 +182,10 @@ type ConnectRequest struct {
 }
 
 func (p ConnectRequest) MarshalBinary() ([]byte, error) {
-	nameBytes := []byte(p.Name)
+	nameBytes, err := encodeString(p.Name, 1, MaxNameLength, "name")
+	if err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 3+len(nameBytes)+8)
 	buf[0] = p.ClientVersion
 	binary.LittleEndian.PutUint16(buf[1:3], uint16(len(nameBytes)))
@@ -159,14 +202,17 @@ func UnmarshalConnectRequest(data []byte) (ConnectRequest, error) {
 	}
 	version := data[0]
 	nameLen := int(binary.LittleEndian.Uint16(data[1:3]))
-	if nameLen < 1 || nameLen > maxNameLength {
+	if nameLen < 1 || nameLen > MaxNameLength {
 		return ConnectRequest{}, fmt.Errorf("invalid name length: %d", nameLen)
 	}
 	offset := 3
 	if len(data) < offset+nameLen+8 {
 		return ConnectRequest{}, fmt.Errorf("ConnectRequest truncated")
 	}
-	name := string(data[offset : offset+nameLen])
+	name, err := decodeString(data[offset:offset+nameLen], "name")
+	if err != nil {
+		return ConnectRequest{}, err
+	}
 	sessionID := int32(binary.LittleEndian.Uint32(data[offset+nameLen : offset+nameLen+4]))
 	gameID := int32(binary.LittleEndian.Uint32(data[offset+nameLen+4 : offset+nameLen+8]))
 	return ConnectRequest{version, name, sessionID, gameID}, nil
@@ -174,8 +220,7 @@ func UnmarshalConnectRequest(data []byte) (ConnectRequest, error) {
 
 // ConnectAccept is the payload for ConnectAcceptType.
 //
-// Sent by the host to confirm a connection and assign a client ID and token.
-// Also sent by the relay to the host on successful HOST_REGISTER (ClientID == 1).
+// Sent by the host to confirm a connection and assign a client ID and token. Also sent by the relay to the host on successful HOST_REGISTER (ClientID == 1).
 type ConnectAccept struct {
 	ClientID  uint8
 	SessionID int32
@@ -209,7 +254,10 @@ type ConnectDeny struct {
 }
 
 func (p ConnectDeny) MarshalBinary() ([]byte, error) {
-	reasonBytes := []byte(p.Reason)
+	reasonBytes, err := encodeString(p.Reason, 1, MaxReasonLength, "reason")
+	if err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 2+len(reasonBytes))
 	binary.LittleEndian.PutUint16(buf[0:2], uint16(len(reasonBytes)))
 	copy(buf[2:], reasonBytes)
@@ -221,13 +269,17 @@ func UnmarshalConnectDeny(data []byte) (ConnectDeny, error) {
 		return ConnectDeny{}, fmt.Errorf("ConnectDeny too short")
 	}
 	reasonLen := int(binary.LittleEndian.Uint16(data[0:2]))
-	if reasonLen < 1 || reasonLen > maxDescriptionLength {
+	if reasonLen < 1 || reasonLen > MaxReasonLength {
 		return ConnectDeny{}, fmt.Errorf("invalid reason length: %d", reasonLen)
 	}
 	if len(data) < 2+reasonLen {
 		return ConnectDeny{}, fmt.Errorf("ConnectDeny truncated")
 	}
-	return ConnectDeny{Reason: string(data[2 : 2+reasonLen])}, nil
+	reason, err := decodeString(data[2:2+reasonLen], "reason")
+	if err != nil {
+		return ConnectDeny{}, err
+	}
+	return ConnectDeny{Reason: reason}, nil
 }
 
 // SessionConfig is the payload for SessionConfigType.
@@ -266,8 +318,14 @@ type PacketTypeEntry struct {
 }
 
 func (e PacketTypeEntry) MarshalBinary() ([]byte, error) {
-	nameBytes := []byte(e.Name)
-	descBytes := []byte(e.Description)
+	nameBytes, err := encodeString(e.Name, 0, MaxNameLength, "packet type name")
+	if err != nil {
+		return nil, err
+	}
+	descBytes, err := encodeString(e.Description, 0, MaxDescriptionLength, "packet type description")
+	if err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 0, 3+len(nameBytes)+len(descBytes))
 	buf = append(buf, e.PacketID, byte(len(nameBytes)))
 	buf = append(buf, nameBytes...)
@@ -282,14 +340,17 @@ func unmarshalPacketTypeEntry(data []byte, offset int) (PacketTypeEntry, int, er
 	}
 	packetID := data[offset]
 	nameLen := int(data[offset+1])
-	if nameLen > maxNameLength {
+	if nameLen > MaxNameLength {
 		return PacketTypeEntry{}, 0, fmt.Errorf("PacketTypeEntry name too long: %d", nameLen)
 	}
 	offset += 2
 	if len(data)-offset < nameLen {
 		return PacketTypeEntry{}, 0, fmt.Errorf("PacketTypeEntry name truncated")
 	}
-	name := string(data[offset : offset+nameLen])
+	name, err := decodeString(data[offset:offset+nameLen], "packet type name")
+	if err != nil {
+		return PacketTypeEntry{}, 0, err
+	}
 	offset += nameLen
 	if len(data)-offset < 1 {
 		return PacketTypeEntry{}, 0, fmt.Errorf("PacketTypeEntry truncated at descLen")
@@ -299,7 +360,10 @@ func unmarshalPacketTypeEntry(data []byte, offset int) (PacketTypeEntry, int, er
 	if len(data)-offset < descLen {
 		return PacketTypeEntry{}, 0, fmt.Errorf("PacketTypeEntry description truncated")
 	}
-	desc := string(data[offset : offset+descLen])
+	desc, err := decodeString(data[offset:offset+descLen], "packet type description")
+	if err != nil {
+		return PacketTypeEntry{}, 0, err
+	}
 	return PacketTypeEntry{packetID, name, desc}, offset + descLen, nil
 }
 
@@ -311,6 +375,9 @@ type PacketTypeRegistry struct {
 }
 
 func (p PacketTypeRegistry) MarshalBinary() ([]byte, error) {
+	if err := requireCount(len(p.Entries), "packet type entries"); err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 2)
 	binary.LittleEndian.PutUint16(buf, uint16(len(p.Entries)))
 	for _, e := range p.Entries {
@@ -328,8 +395,8 @@ func UnmarshalPacketTypeRegistry(data []byte) (PacketTypeRegistry, error) {
 		return PacketTypeRegistry{}, fmt.Errorf("PacketTypeRegistry too short")
 	}
 	count := int(binary.LittleEndian.Uint16(data[0:2]))
-	if count > maxPacketCount {
-		return PacketTypeRegistry{}, fmt.Errorf("too many packet type entries: %d", count)
+	if err := requireCount(count, "packet type entries"); err != nil {
+		return PacketTypeRegistry{}, err
 	}
 	entries := make([]PacketTypeEntry, 0, count)
 	offset := 2
@@ -430,6 +497,9 @@ type Ack struct {
 }
 
 func (p Ack) MarshalBinary() ([]byte, error) {
+	if err := requireCount(len(p.Sequences), "ack sequences"); err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 2+2*len(p.Sequences))
 	binary.LittleEndian.PutUint16(buf[0:2], uint16(len(p.Sequences)))
 	for i, s := range p.Sequences {
@@ -443,8 +513,8 @@ func UnmarshalAck(data []byte) (Ack, error) {
 		return Ack{}, fmt.Errorf("Ack too short")
 	}
 	count := int(binary.LittleEndian.Uint16(data[0:2]))
-	if count > maxPacketCount {
-		return Ack{}, fmt.Errorf("too many ack sequences: %d", count)
+	if err := requireCount(count, "ack sequences"); err != nil {
+		return Ack{}, err
 	}
 	if len(data) < 2+count*2 {
 		return Ack{}, fmt.Errorf("Ack truncated")

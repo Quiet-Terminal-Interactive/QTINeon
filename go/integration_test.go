@@ -83,8 +83,9 @@ func TestIntegrationClientAssignedID(t *testing.T) {
 func TestIntegrationHostSeesClient(t *testing.T) {
 	s := newTestStack(t)
 	clients := s.host.ConnectedClients()
-	if clients[2] != "player1" {
-		t.Errorf("ConnectedClients()[2] = %q, want %q", clients[2], "player1")
+	want := []ClientInfo{{ID: 2, Name: "player1"}}
+	if len(clients) != 1 || clients[0] != want[0] {
+		t.Errorf("ConnectedClients() = %v, want %v", clients, want)
 	}
 }
 
@@ -117,12 +118,12 @@ func TestIntegrationSessionConfigDelivered(t *testing.T) {
 		}
 	})
 
-	var configs []SessionConfig
+	configs := &recorder[SessionConfig]{}
 	client, err := NewClient("p", cfg)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	client.SetSessionConfigCallback(func(sc SessionConfig) { configs = append(configs, sc) })
+	client.SetSessionConfigCallback(func(sc SessionConfig) { configs.add(sc) })
 	if ok := client.Connect(1, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); !ok {
 		t.Fatal("client.Connect() failed")
 	}
@@ -134,11 +135,11 @@ func TestIntegrationSessionConfigDelivered(t *testing.T) {
 	})
 	time.Sleep(200 * time.Millisecond)
 
-	if len(configs) != 1 {
-		t.Fatalf("len(configs) = %d, want 1", len(configs))
+	if len(configs.get()) != 1 {
+		t.Fatalf("len(configs.get()) = %d, want 1", len(configs.get()))
 	}
-	if configs[0].TickRate != 30 {
-		t.Errorf("TickRate = %d, want 30", configs[0].TickRate)
+	if configs.get()[0].TickRate != 30 {
+		t.Errorf("TickRate = %d, want 30", configs.get()[0].TickRate)
 	}
 }
 
@@ -176,12 +177,12 @@ func TestIntegrationRegistryDelivered(t *testing.T) {
 		}
 	})
 
-	var registries []PacketTypeRegistry
+	registries := &recorder[PacketTypeRegistry]{}
 	client, err := NewClient("p", cfg)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	client.SetPacketTypeRegistryCallback(func(r PacketTypeRegistry) { registries = append(registries, r) })
+	client.SetPacketTypeRegistryCallback(func(r PacketTypeRegistry) { registries.add(r) })
 	if ok := client.Connect(1, net.JoinHostPort("127.0.0.1", strconv.Itoa(port))); !ok {
 		t.Fatal("client.Connect() failed")
 	}
@@ -193,11 +194,11 @@ func TestIntegrationRegistryDelivered(t *testing.T) {
 	})
 	time.Sleep(200 * time.Millisecond)
 
-	if len(registries) != 1 {
-		t.Fatalf("len(registries) = %d, want 1", len(registries))
+	if len(registries.get()) != 1 {
+		t.Fatalf("len(registries.get()) = %d, want 1", len(registries.get()))
 	}
-	if len(registries[0].Entries) != 1 || registries[0].Entries[0].Name != "MOVE" {
-		t.Errorf("registries[0].Entries = %v, want single MOVE entry", registries[0].Entries)
+	if len(registries.get()[0].Entries) != 1 || registries.get()[0].Entries[0].Name != "MOVE" {
+		t.Errorf("registries.get()[0].Entries = %v, want single MOVE entry", registries.get()[0].Entries)
 	}
 }
 
@@ -208,24 +209,24 @@ func TestIntegrationClientToHostGamePacket(t *testing.T) {
 		packetType uint8
 		sender     uint8
 	}
-	var got []received
-	s.host.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte) {
-		got = append(got, received{packetType, sender})
+	got := &recorder[received]{}
+	s.host.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte, _ uint16) {
+		got.add(received{packetType, sender})
 	})
 
-	if err := s.client.SendPacket([]byte{0xDE, 0xAD}, 0x10, 1); err != nil {
+	if _, err := s.client.SendPacket([]byte{0xDE, 0xAD}, 0x10, 1); err != nil {
 		t.Fatalf("SendPacket: %v", err)
 	}
 	time.Sleep(200 * time.Millisecond)
 
-	if len(got) < 1 {
+	if len(got.get()) < 1 {
 		t.Fatal("expected at least 1 unhandled packet on host")
 	}
-	if got[0].packetType != 0x10 {
-		t.Errorf("packetType = %#x, want 0x10", got[0].packetType)
+	if got.get()[0].packetType != 0x10 {
+		t.Errorf("packetType = %#x, want 0x10", got.get()[0].packetType)
 	}
-	if got[0].sender != 2 {
-		t.Errorf("sender = %d, want 2", got[0].sender)
+	if got.get()[0].sender != 2 {
+		t.Errorf("sender = %d, want 2", got.get()[0].sender)
 	}
 }
 
@@ -236,13 +237,13 @@ func TestIntegrationBroadcastToTwoClients(t *testing.T) {
 		packetType uint8
 		sender     uint8
 	}
-	var got []received
+	got := &recorder[received]{}
 	client2, err := NewClient("player2", s.cfg)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	client2.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte) {
-		got = append(got, received{packetType, sender})
+	client2.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte, _ uint16) {
+		got.add(received{packetType, sender})
 	})
 	if ok := client2.Connect(1, net.JoinHostPort("127.0.0.1", strconv.Itoa(s.cfg.RelayPort))); !ok {
 		t.Fatal("client2.Connect() failed")
@@ -255,16 +256,16 @@ func TestIntegrationBroadcastToTwoClients(t *testing.T) {
 	})
 	time.Sleep(100 * time.Millisecond)
 
-	if err := s.client.SendPacket([]byte{0x01, 0x02}, 0x11, 0); err != nil {
+	if _, err := s.client.SendPacket([]byte{0x01, 0x02}, 0x11, 0); err != nil {
 		t.Fatalf("SendPacket: %v", err)
 	}
 	time.Sleep(200 * time.Millisecond)
 
-	if len(got) < 1 {
+	if len(got.get()) < 1 {
 		t.Fatal("expected client2 to receive at least 1 broadcast packet")
 	}
-	if got[0].packetType != 0x11 {
-		t.Errorf("packetType = %#x, want 0x11", got[0].packetType)
+	if got.get()[0].packetType != 0x11 {
+		t.Errorf("packetType = %#x, want 0x11", got.get()[0].packetType)
 	}
 }
 
@@ -292,9 +293,9 @@ func TestIntegrationReconnectAfterStop(t *testing.T) {
 func TestIntegrationHostNotifiedOnClientDisconnect(t *testing.T) {
 	s := newTestStack(t)
 
-	var disconnected []uint8
+	disconnected := &recorder[uint8]{}
 	s.host.SetClientDisconnectCallback(func(clientID uint8) {
-		disconnected = append(disconnected, clientID)
+		disconnected.add(clientID)
 	})
 
 	if err := s.client.Stop(); err != nil {
@@ -303,26 +304,26 @@ func TestIntegrationHostNotifiedOnClientDisconnect(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 
 	found := false
-	for _, cid := range disconnected {
+	for _, cid := range disconnected.get() {
 		if cid == 2 {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("disconnected = %v, want to contain 2", disconnected)
+		t.Errorf("disconnected.get() = %v, want to contain 2", disconnected.get())
 	}
 }
 
 func TestIntegrationDisconnectCallbackOnClient(t *testing.T) {
 	s := newTestStack(t)
 
-	var dcEvents []uint8
+	dcEvents := &recorder[uint8]{}
 	client2, err := NewClient("player2", s.cfg)
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
 	client2.SetDisconnectCallback(func(clientID uint8) {
-		dcEvents = append(dcEvents, clientID)
+		dcEvents.add(clientID)
 	})
 	if ok := client2.Connect(1, net.JoinHostPort("127.0.0.1", strconv.Itoa(s.cfg.RelayPort))); !ok {
 		t.Fatal("client2.Connect() failed")
@@ -340,7 +341,7 @@ func TestIntegrationDisconnectCallbackOnClient(t *testing.T) {
 	}
 	time.Sleep(300 * time.Millisecond)
 
-	if len(dcEvents) < 1 {
+	if len(dcEvents.get()) < 1 {
 		t.Error("expected at least 1 disconnect event on client2")
 	}
 }

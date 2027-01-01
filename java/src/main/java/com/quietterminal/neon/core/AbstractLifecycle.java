@@ -3,8 +3,10 @@ package com.quietterminal.neon.core;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Thread-safe base implementation of {@link Lifecycle} using compare-and-set state transitions.
- * Subclasses implement {@link #doStart()} and {@link #doStop()}; this class handles the
+ * Thread-safe base implementation of {@link Lifecycle} using compare-and-set
+ * state transitions.
+ * Subclasses implement {@link #doStart()} and {@link #doStop()}; this class
+ * handles the
  * state machine and exception handling.
  */
 public abstract class AbstractLifecycle implements Lifecycle {
@@ -41,6 +43,15 @@ public abstract class AbstractLifecycle implements Lifecycle {
             state.set(State.FAILED);
             throw e;
         }
+    }
+
+    /**
+     * Moves straight to {@link State#RUNNING}. Used by {@code NeonClient} after a
+     * successful
+     * reconnect, which can follow a stop or a failure.
+     */
+    protected final void forceRunning() {
+        state.set(State.RUNNING);
     }
 
     @Override

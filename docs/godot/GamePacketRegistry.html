@@ -413,43 +413,41 @@ a { color: var(--link); }
   <nav id="sidebar">
     <a href="index.html">Overview</a>
     <div class="nav-section">Classes</div>
-<a href="BatchAckManager.html">BatchAckManager</a>
 <a href="DtlsConfig.html">DtlsConfig</a>
 <a href="GamePacketRegistry.html" class="active">GamePacketRegistry</a>
 <a href="NeonClient.html">NeonClient</a>
 <a href="NeonConfig.html">NeonConfig</a>
 <a href="NeonHost.html">NeonHost</a>
+<a href="NeonLifecycle.html">NeonLifecycle</a>
 <a href="NeonRelay.html">NeonRelay</a>
-<a href="ReliablePacketManager.html">ReliablePacketManager</a>
-<a href="neon_client_runner.html">neon_client_runner</a>
-<a href="neon_host_runner.html">neon_host_runner</a>
+<a href="behaviour_runner.html">behaviour_runner</a>
+<a href="config_cases.html">config_cases</a>
 <a href="plugin.html">plugin</a>
+<a href="run_tests.html">run_tests</a>
   </nav>
   <main>
 <div class="page-title">
   <h1>GamePacketRegistry <span class="file-tag">GamePacketRegistry.gd</span></h1>
   <div class="extends-line">extends <span class="ext-name">RefCounted</span></div>
-  <div class="page-doc"><p>Registry of game-specific packet type IDs, names, and descriptions.</p>
-<p>Assign an instance to [member NeonHost.packet_registry] to have the host broadcast the registry to each client when they connect. Clients receive it via [member NeonClient.packet_registry_callback].</p>
-<p>All game packet IDs must be &gt;= <code>0x10</code>. IDs below that are reserved for the Neon protocol.</p></div>
+  <div class="page-doc"><p>Application-defined game packet types, advertised to clients in a <code>PACKET_TYPE_REGISTRY</code> packet.</p>
+<p><pre><code> var registry := GamePacketRegistry.new() registry.register(0x10, &quot;POSITION&quot;, &quot;Player position update&quot;) host.set_game_packet_registry(registry) </code></pre> Safe to use from several threads.</p></div>
 </div>
 
 <details open>
   <div class="index-panel">
     <summary>Index</summary>
     <div class="index-body">
-      <div class="index-section-label">Properties</div><a href="#var-_entries">_entries</a><a href="#var-arr">arr</a><a href="#var-e">e</a><div class="index-section-label">Methods</div><a href="#fn-register">register</a><a href="#fn-unregister">unregister</a><a href="#fn-has">has</a><a href="#fn-to_entry_array">to_entry_array</a>
+      <div class="index-section-label">Constants</div><a href="#const-_Proto">_Proto</a><div class="index-section-label">Properties</div><a href="#var-_descriptors">_descriptors</a><a href="#var-_mutex">_mutex</a><a href="#var-error">error</a><a href="#var-out">out</a><a href="#var-empty">empty</a><div class="index-section-label">Methods</div><a href="#fn-register">register</a><a href="#fn-descriptors">descriptors</a><a href="#fn-is_empty">is_empty</a>
     </div>
   </div>
 </details>
-<div class="section"><h2>Properties</h2><table class="member-table"><thead><tr><th>Type</th><th>Name</th><th>Default</th><th>Description</th></tr></thead><tbody><tr id="var-_entries"><td class="type-col"><span class="type-col">Dictionary</span></td><td class="name-col">_entries</td><td class="default-col">{}</td><td class="doc-col"></td></tr><tr id="var-arr"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">arr</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-e"><td class="type-col"><span class="type-col">Dictionary</span></td><td class="name-col">e</td><td class="default-col">_entries[id]</td><td class="doc-col"></td></tr></tbody></table></div>
+<div class="section"><h2>Constants</h2><table class="member-table"><thead><tr><th>Name</th><th>Value</th><th>Description</th></tr></thead><tbody><tr id="const-_Proto"><td class="name-col">_Proto</td><td class="default-col">preload(&quot;res://addons/qti_neon/_protocol.gd&quot;)</td><td class="doc-col"></td></tr></tbody></table></div>
+<div class="section"><h2>Properties</h2><table class="member-table"><thead><tr><th>Type</th><th>Name</th><th>Default</th><th>Description</th></tr></thead><tbody><tr id="var-_descriptors"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">_descriptors</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-_mutex"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">_mutex</td><td class="default-col">Mutex.new()</td><td class="doc-col"></td></tr><tr id="var-error"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">error</td><td class="default-col">_check(packet_id, name, description)</td><td class="doc-col"></td></tr><tr id="var-out"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">out</td><td class="default-col">_descriptors.duplicate(true)</td><td class="doc-col"></td></tr><tr id="var-empty"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">empty</td><td class="default-col">_descriptors.is_empty()</td><td class="doc-col"></td></tr></tbody></table></div>
 <div class="section"><h2>Methods</h2>
-<div class="fn-entry" id="fn-register"><div class="fn-sig"><span class="kw">func</span><span class="fn">register</span><span class="paren">(</span><span class="pn">packet_id</span><span class="sep">:</span><span class="pt">int</span><span class="sep">, </span><span class="pn">name</span><span class="sep">:</span><span class="pt">String</span><span class="sep">, </span><span class="pn">description</span><span class="sep">:</span><span class="pt">String</span><span class="sep">=</span><span class="pd">&quot;&quot;</span><span class="paren">)</span></div><div class="fn-body"><div class="fn-doc"><p>Registers a game packet type.</p>
-<p><code class="sig-param">packet_id</code> A unique identifier &gt;= <code>0x10</code>. <code class="sig-param">name</code> A short human-readable name for this packet type. <code class="sig-param">description</code> Optional longer description.</p></div><div class="param-list"><table><thead><tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td class="p-name">packet_id</td><td class="p-type">int</td><td class="p-default"></td><td class="p-desc">A unique identifier &gt;=</td></tr><tr><td class="p-name">name</td><td class="p-type">String</td><td class="p-default"></td><td class="p-desc">A short human-readable name for this packet type.</td></tr><tr><td class="p-name">description</td><td class="p-type">String</td><td class="p-default">&quot;&quot;</td><td class="p-desc">Optional longer description.</td></tr></tbody></table></div></div></div>
-<div class="fn-entry" id="fn-unregister"><div class="fn-sig"><span class="kw">func</span><span class="fn">unregister</span><span class="paren">(</span><span class="pn">packet_id</span><span class="sep">:</span><span class="pt">int</span><span class="paren">)</span></div><div class="fn-body"><div class="fn-doc"><p>Removes a previously registered packet type. <code class="sig-param">packet_id</code> The ID to remove.</p></div><div class="param-list"><table><thead><tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td class="p-name">packet_id</td><td class="p-type">int</td><td class="p-default"></td><td class="p-desc">The ID to remove.</td></tr></tbody></table></div></div></div>
-<div class="fn-entry" id="fn-has"><div class="fn-sig"><span class="kw">func</span><span class="fn">has</span><span class="paren">(</span><span class="pn">packet_id</span><span class="sep">:</span><span class="pt">int</span><span class="paren">)</span><span class="sep"> -&gt; </span><span class="ret">bool</span></div><div class="fn-body"><div class="fn-doc"><p>Returns <code>true</code> if <code class="sig-param">packet_id</code> is registered.</p></div><div class="param-list"><table><thead><tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td class="p-name">packet_id</td><td class="p-type">int</td><td class="p-default"></td><td class="p-desc">is registered.</td></tr></tbody></table></div></div></div>
-<div class="fn-entry" id="fn-to_entry_array"><div class="fn-sig"><span class="kw">func</span><span class="fn">to_entry_array</span><span class="paren">(</span><span class="paren">)</span><span class="sep"> -&gt; </span><span class="ret">Array</span></div><div class="fn-body"><div class="fn-doc"><p>Serializes the registry to an array suitable for protocol transmission.</p>
-<p>Each entry is a <code>Dictionary</code> with <code>packet_id</code>, <code>name</code>, and <code>description</code> keys.</p></div></div></div>
+<div class="fn-entry" id="fn-register"><div class="fn-sig"><span class="kw">func</span><span class="fn">register</span><span class="paren">(</span><span class="pn">packet_id</span><span class="sep">:</span><span class="pt">int</span><span class="sep">, </span><span class="pn">name</span><span class="sep">:</span><span class="pt">String</span><span class="sep">, </span><span class="pn">description</span><span class="sep">:</span><span class="pt">String</span><span class="sep">=</span><span class="pd">&quot;&quot;</span><span class="paren">)</span><span class="sep"> -&gt; </span><span class="ret">String</span></div><div class="fn-body"><div class="fn-doc"><p>Registers a game packet type. Returns an empty string on success, or the reason it was refused: <code class="sig-param">packet_id</code> outside 0x10-0xFF or already registered, <code class="sig-param">name</code> over 64 UTF-8 bytes, <code class="sig-param">description</code> over 255 UTF-8 bytes, or 100 types already registered.</p></div><div class="param-list"><table><thead><tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td class="p-name">packet_id</td><td class="p-type">int</td><td class="p-default"></td><td class="p-desc">outside 0x10-0xFF or already registered,</td></tr><tr><td class="p-name">name</td><td class="p-type">String</td><td class="p-default"></td><td class="p-desc">over 64
+UTF-8 bytes,</td></tr><tr><td class="p-name">description</td><td class="p-type">String</td><td class="p-default">&quot;&quot;</td><td class="p-desc">over 255 UTF-8 bytes, or 100 types already registered.</td></tr></tbody></table></div></div></div>
+<div class="fn-entry" id="fn-descriptors"><div class="fn-sig"><span class="kw">func</span><span class="fn">descriptors</span><span class="paren">(</span><span class="paren">)</span><span class="sep"> -&gt; </span><span class="ret">Array</span></div><div class="fn-body"><div class="fn-doc"><p>Returns the registered types, in registration order, as <code>{packet_id, name, description}</code> dictionaries.</p></div></div></div>
+<div class="fn-entry" id="fn-is_empty"><div class="fn-sig"><span class="kw">func</span><span class="fn">is_empty</span><span class="paren">(</span><span class="paren">)</span><span class="sep"> -&gt; </span><span class="ret">bool</span></div><div class="fn-body"><div class="fn-doc"><p>Returns <code>true</code> if no types are registered.</p></div></div></div>
 </div></main>
 </div>
 </body>

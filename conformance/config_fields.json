@@ -1,0 +1,216 @@
+[
+ {
+  "name": "bufferSize",
+  "type": "int",
+  "default": "65535",
+  "doc": "Maximum UDP datagram size in bytes that is accepted when {@link #isEnforceBufferSize()} is true.",
+  "min": 8,
+  "max": 65535
+ },
+ {
+  "name": "enforceBufferSize",
+  "type": "boolean",
+  "default": "true",
+  "doc": "If true, received datagrams longer than {@link #getBufferSize()} are discarded. If false, datagrams of any size up to 65535 bytes are accepted."
+ },
+ {
+  "name": "relayPort",
+  "type": "int",
+  "default": "7777",
+  "doc": "UDP port the relay binds to. 0 picks an ephemeral port.",
+  "min": 0,
+  "max": 65535
+ },
+ {
+  "name": "relayCleanupIntervalMs",
+  "type": "int",
+  "default": "5000",
+  "doc": "How often the relay evicts stale peers, pending requests and rate limiters (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "relayClientTimeoutMs",
+  "type": "int",
+  "default": "15000",
+  "doc": "How long a peer, pending connection or rate limiter may be silent before the relay evicts it (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "relayMainLoopSleepMs",
+  "type": "int",
+  "default": "1",
+  "doc": "Sleep between relay loop iterations (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "maxPendingConnections",
+  "type": "int",
+  "default": "64",
+  "doc": "Maximum connection requests, and separately reconnect requests, the relay holds while waiting for hosts.",
+  "min": 1,
+  "max": null
+ },
+ {
+  "name": "maxRateLimiters",
+  "type": "int",
+  "default": "1024",
+  "doc": "Maximum number of source addresses the relay tracks for rate limiting. Packets from new sources are dropped when full.",
+  "min": 1,
+  "max": null
+ },
+ {
+  "name": "maxPacketsPerSecond",
+  "type": "int",
+  "default": "100",
+  "doc": "Maximum packets per second the relay accepts from one source address.",
+  "min": 1,
+  "max": null
+ },
+ {
+  "name": "maxClientsPerSession",
+  "type": "int",
+  "default": "32",
+  "doc": "Maximum connected clients in one session, enforced by both the relay and the host.",
+  "min": 1,
+  "max": 253
+ },
+ {
+  "name": "maxTotalConnections",
+  "type": "int",
+  "default": "1024",
+  "doc": "Maximum connected clients across all sessions on one relay.",
+  "min": 1,
+  "max": null
+ },
+ {
+  "name": "hostAckTimeoutMs",
+  "type": "int",
+  "default": "2000",
+  "doc": "How long the host waits for a SESSION_CONFIG acknowledgement before resending it (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "hostMaxAckRetries",
+  "type": "int",
+  "default": "5",
+  "doc": "How many times the host resends an unacknowledged SESSION_CONFIG.",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "hostSessionTokenTimeoutMs",
+  "type": "int",
+  "default": "300000",
+  "doc": "How long a disconnected client's reconnect token stays valid (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "hostGracefulShutdownTimeoutMs",
+  "type": "int",
+  "default": "3000",
+  "doc": "How long {@code NeonHost.stop()} waits for outstanding acknowledgements (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "hostProcessingLoopSleepMs",
+  "type": "int",
+  "default": "10",
+  "doc": "Sleep between host loop iterations (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "hostPingIntervalMs",
+  "type": "int",
+  "default": "5000",
+  "doc": "How often the host pings the relay to keep its session registered (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "hostSessionTickRate",
+  "type": "short",
+  "default": "60",
+  "doc": "Tick rate advertised to clients in SESSION_CONFIG.",
+  "min": 1,
+  "max": 32767
+ },
+ {
+  "name": "hostSessionMaxPacketSize",
+  "type": "short",
+  "default": "1200",
+  "doc": "Maximum game packet payload size in bytes, advertised to clients and enforced on send.",
+  "min": 1,
+  "max": 32767
+ },
+ {
+  "name": "clientConnectionTimeoutMs",
+  "type": "int",
+  "default": "5000",
+  "doc": "Timeout for the DTLS handshake, relay registration, connect and each reconnect attempt (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "clientPingIntervalMs",
+  "type": "int",
+  "default": "5000",
+  "doc": "How often a client pings the host (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "clientInitialReconnectDelayMs",
+  "type": "int",
+  "default": "1000",
+  "doc": "Delay before the second reconnect attempt; doubles after each failed attempt (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "clientMaxReconnectDelayMs",
+  "type": "int",
+  "default": "30000",
+  "doc": "Upper bound for the reconnect delay (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "clientMaxReconnectAttempts",
+  "type": "int",
+  "default": "6",
+  "doc": "Default number of reconnect attempts.",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "clientProcessingLoopSleepMs",
+  "type": "int",
+  "default": "10",
+  "doc": "Sleep between client loop iterations (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "reliablePacketTimeoutMs",
+  "type": "int",
+  "default": "2000",
+  "doc": "How long to wait for an ACK before resending a reliable packet (ms).",
+  "min": 0,
+  "max": null
+ },
+ {
+  "name": "reliablePacketMaxRetries",
+  "type": "int",
+  "default": "5",
+  "doc": "How many times a reliable packet is resent before delivery is reported as failed.",
+  "min": 0,
+  "max": null
+ }
+]

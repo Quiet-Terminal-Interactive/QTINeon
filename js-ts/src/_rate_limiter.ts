@@ -1,44 +1,29 @@
-const VIOLATION_THRESHOLD = 10;
-
+/**
+ * Per-source token bucket. Holds `maxTokensPerSecond` tokens, refilled to full once a second has
+ * passed since the last refill; each accepted packet takes one token.
+ */
 export class RateLimiter {
   private tokens: number;
-  private readonly maxTokens: number;
-  private lastRefill: number;
-  private violations = 0;
-  private lastAccessMs: number;
+  private lastRefillMs: number;
+  lastAccessMs: number;
 
-  constructor(maxTokensPerSecond: number) {
-    this.maxTokens = maxTokensPerSecond;
-    this.tokens = maxTokensPerSecond;
-    this.lastRefill = Date.now();
-    this.lastAccessMs = this.lastRefill;
+  constructor(private readonly maxTokens: number, nowMs: number) {
+    this.tokens = maxTokens;
+    this.lastRefillMs = nowMs;
+    this.lastAccessMs = nowMs;
   }
 
-  allowPacket(): boolean {
-    const now = Date.now();
-    this.lastAccessMs = now;
-    this._refill(now);
+  /** Takes a token if one is available. */
+  allowPacket(nowMs: number): boolean {
+    this.lastAccessMs = nowMs;
+    if (nowMs - this.lastRefillMs >= 1000) {
+      this.tokens = this.maxTokens;
+      this.lastRefillMs = nowMs;
+    }
     if (this.tokens > 0) {
       this.tokens--;
       return true;
     }
-    this.violations++;
     return false;
-  }
-
-  get isThrottled(): boolean {
-    return this.violations > VIOLATION_THRESHOLD;
-  }
-
-  get lastAccess(): number {
-    return this.lastAccessMs;
-  }
-
-  private _refill(now: number): void {
-    if (now - this.lastRefill >= 1000) {
-      this.tokens = this.maxTokens;
-      this.lastRefill = now;
-      if (this.violations > 0) this.violations--;
-    }
   }
 }

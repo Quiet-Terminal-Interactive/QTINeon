@@ -25,7 +25,7 @@ var _ca_path: String
 ## Creates a server-side config from a PEM certificate and private key.
 ##
 ## Use this when configuring a [NeonRelay].
-## [param cert_path] Path to the PEM certificate file.
+## [param cert_path] Path to the PEM certificate file ([code]res://[/code], [code]user://[/code] or absolute).
 ## [param key_path] Path to the PEM private key file.
 static func from_key_store(cert_path: String, key_path: String) -> DtlsConfig:
 	var cfg := DtlsConfig.new()
@@ -57,12 +57,41 @@ static func insecure_trust_all() -> DtlsConfig:
 func build_tls_options(relay_hostname: String = "") -> TLSOptions:
 	match mode:
 		Mode.SERVER:
-			var key := load(_key_path) as CryptoKey
-			var cert := load(_cert_path) as X509Certificate
+			var key := CryptoKey.new()
+			var cert := X509Certificate.new()
+			if key.load(_key_path) != OK or cert.load(_cert_path) != OK:
+				push_error("DtlsConfig: cannot load certificate or key")
 			return TLSOptions.server(key, cert)
 		Mode.CLIENT_TRUSTED:
-			var ca := load(_ca_path) as X509Certificate
+			var ca := X509Certificate.new()
+			if ca.load(_ca_path) != OK:
+				push_error("DtlsConfig: cannot load CA certificate '%s'" % _ca_path)
 			return TLSOptions.client(ca, relay_hostname)
 		Mode.CLIENT_INSECURE:
-			return TLSOptions.client_unsafe()
-	return TLSOptions.client_unsafe()
+			return _insecure_options()
+	return _insecure_options()
+
+
+## Godot 4.3 skips certificate verification for [method TLSOptions.client_unsafe] only when it is
+## given a trusted chain (without one it still verifies against the system CAs). Any certificate
+## does; it is never used, since nothing is verified. Godot 4.4 and newer do the opposite: given a
+## chain they verify against it, and without one they skip verification, so they get no chain.
+const _PLACEHOLDER_CERTIFICATE := """-----BEGIN CERTIFICATE-----
+MIIBhjCCASygAwIBAgIUM9639af8d7FR7G56NtjLDdi/wVswCgYIKoZIzj0EAwIw
+KDEmMCQGA1UEAwwdUVRJIE5lb24gaW5zZWN1cmUgcGxhY2Vob2xkZXIwIBcNMjYx
+MjMxMjMyMzAyWhgPMjEyNjEyMDcyMzIzMDJaMCgxJjAkBgNVBAMMHVFUSSBOZW9u
+IGluc2VjdXJlIHBsYWNlaG9sZGVyMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
++v6gEP/dykKlSjfHiInzuawafoly6XZ63OOph23k6mwMo1yzrw6VSNgVOsdgRB7X
+ME7szP3bz8O0Y6VFNkKSkqMyMDAwHQYDVR0OBBYEFOJrd8ccV+O6iC548ywmMC2m
+CTImMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhALyJDApStKYW
+veoMkBPfPvMiNPdshFMZ0n6LZZTE6GzpAiASqeqo5aWAqZH0fg22qGuSat8sIEg9
+JLjdof9Ux4yjNg==
+-----END CERTIFICATE-----"""
+
+
+static func _insecure_options() -> TLSOptions:
+	if Engine.get_version_info()["hex"] >= 0x040400:
+		return TLSOptions.client_unsafe()
+	var placeholder := X509Certificate.new()
+	placeholder.load_from_string(_PLACEHOLDER_CERTIFICATE)
+	return TLSOptions.client_unsafe(placeholder)

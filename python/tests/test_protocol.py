@@ -24,7 +24,6 @@ from qti_neon import (
     ReconnectRequest,
     GamePacket,
 )
-from qti_neon._protocol import _signed16
 
 
 # ---------------------------------------------------------------------------
@@ -269,31 +268,3 @@ class TestNeonPacket:
     def test_total_length(self):
         pkt = NeonPacket.create(PacketType.PING, 0, 0, 0, Ping(0))
         assert len(pkt.to_bytes()) == HEADER_SIZE + 8  # 8-byte Ping payload
-
-
-# ---------------------------------------------------------------------------
-# _signed16 helper
-# ---------------------------------------------------------------------------
-
-class TestSigned16:
-    def test_positive(self):
-        assert _signed16(10) == 10
-
-    def test_max_positive(self):
-        assert _signed16(32767) == 32767
-
-    def test_wraps_to_negative(self):
-        assert _signed16(32768) == -32768
-
-    def test_minus_one(self):
-        assert _signed16(65535) == -1
-
-    def test_wrap_around_detection(self):
-        # Sequence 1 after 65535 is NOT a duplicate (forward progress across wrap)
-        assert _signed16(1 - 65535) > 0
-        # Sequence 65534 after 0 is backward (two steps behind) → treated as duplicate
-        assert _signed16(65534 - 0) < 0
-        # Sequence 0 after 1 is backward → duplicate
-        assert _signed16(0 - 1) < 0
-        # Sequence 2 after 0 is forward (skipped one, but not backward)
-        assert _signed16(2 - 0) > 0

@@ -1,382 +1,456 @@
 import { randomBytes } from "crypto";
-import { EventEmitter } from "events";
+import { AckTracker, DuplicateFilter } from "./_ack";
 import { NeonConfig } from "./_config";
-import { NeonSocket, Address, parseAddress } from "./_socket";
-import { AckStateMachine } from "./_ack";
+import { Lifecycle } from "./_lifecycle";
+import { log } from "./_log";
 import { GamePacketRegistry } from "./_registry";
+import { Address, NeonSocket, parseAddress, splitAddress } from "./_socket";
 import {
-  NeonPacket,
-  PacketType,
-  makePacket,
-  VERSION,
-  isConnectRequest,
-  isReconnectRequest,
-  isAck,
-  isPing,
-  isDisconnectNotice,
+  AckPayload,
   ConnectAcceptPayload,
   ConnectDenyPayload,
-  SessionConfigPayload,
-  PacketTypeRegistryPayload,
-  AckPayload,
-  PongPayload,
-  DisconnectNoticePayload,
+  ConnectRequestPayload,
   GamePacketPayload,
-  isGamePacket,
+  NeonPacket,
+  PacketType,
+  PingPayload,
+  ReconnectRequestPayload,
+  VERSION,
+  buildHeader,
+  isValidName,
+  makePacket,
 } from "./_protocol";
 
-interface DisconnectedClient {
-  name: string;
-  token: bigint;
-  disconnectedAt: number;
+/** Called with `(packetType, senderId, payload, sequence)` for each game packet. */
+export type GamePacketCallback = (packetType: number, senderId: number, payload: Buffer, sequence: number) => void;
+
+interface Client {
+  readonly name: string;
+  readonly token: bigint;
 }
 
-enum State {
-  CREATED = "CREATED",
-  STARTING = "STARTING",
-  RUNNING = "RUNNING",
-  STOPPING = "STOPPING",
-  STOPPED = "STOPPED",
-  FAILED = "FAILED",
+interface ReservedClient extends Client {
+  readonly disconnectedAtMs: number;
 }
 
-export class NeonHost extends EventEmitter {
-  private config: NeonConfig;
-  private sessionId: number;
-  private relayAddr: Address;
-  private socket: NeonSocket;
-  private ackMachine: AckStateMachine;
+function newToken(): bigint {
+  for (; ;) {
+    const token = randomBytes(8).readBigUInt64LE(0);
+    if (token !== 0n) return token;
+  }
+}
 
+/**
+ * Session host for the Neon multiplayer protocol.
+ *
+ * The host registers a session with the relay, admits clients (assigning client IDs and reconnect
+ * tokens), delivers SESSION_CONFIG reliably, answers pings, and hands game packets to the
+ * application. Its behaviour is the same in every QTI Neon implementation; see ARCHITECTURE.md.
+ *
+ * ```ts
+ * const host = new NeonHost(42, "relay.example.com:7777", new NeonConfig());
+ * host.setClientConnectCallback((id, name) => console.log(`${name} joined as ${id}`));
+ * host.setUnhandledPacketCallback((type, from, payload, seq) => handle(type, from, payload));
+ * void host.startAndRun(); // resolves when the host stops
+ * ```
+ */
+export class NeonHost extends Lifecycle {
+  private readonly config: NeonConfig;
+  private readonly sessionIdValue: number;
+  private readonly relayAddressText: string;
+  private relayAddr: Address | null = null;
+  private readonly socket: NeonSocket;
+  private readonly configAcks: AckTracker;
+  private readonly reliable: AckTracker;
+  private readonly duplicates = new DuplicateFilter();
   private nextSequence = 0;
-  private state = State.CREATED;
+  private lastPingMs = 0;
 
-  private connectedClients = new Map<number, string>();
-  private connectedNames = new Map<string, number>();
-  private clientTokens = new Map<number, bigint>();
-  private disconnectedClients = new Map<number, DisconnectedClient>();
-  private seqToClient = new Map<number, number>();
-
-  private ackInterval: NodeJS.Timeout | null = null;
+  private readonly connected = new Map<number, Client>();
+  private readonly reserved = new Map<number, ReservedClient>();
 
   private onClientConnect: ((clientId: number, name: string, sessionId: number) => void) | null = null;
   private onClientDeny: ((name: string, reason: string) => void) | null = null;
   private onClientDisconnect: ((clientId: number) => void) | null = null;
   private onPingReceived: ((clientId: number) => void) | null = null;
-  private onUnhandledPacket: ((packetType: number, senderClientId: number, payload: Buffer) => void) | null = null;
+  private onUnhandledPacket: GamePacketCallback | null = null;
+  private onDeliveryFailed: ((sequence: number) => void) | null = null;
   private gamePacketRegistry: GamePacketRegistry | null = null;
 
-  constructor(sessionId: number, relayAddress: string, config?: NeonConfig) {
+  /**
+   * Creates a host for `sessionId`.
+   *
+   * @param sessionId session to register; must be positive
+   * @param relayAddress relay address as `"host:port"`
+   * @throws Error if `sessionId` is not positive or the address is malformed
+   */
+  constructor(sessionId: number, relayAddress: string, config: NeonConfig = new NeonConfig()) {
     super();
-    this.config = config ?? new NeonConfig();
-    this.sessionId = sessionId;
-    this.relayAddr = parseAddress(relayAddress);
-    this.socket = new NeonSocket(undefined, this.config);
-    this.ackMachine = new AckStateMachine(this.config.hostAckTimeoutMs, this.config.hostMaxAckRetries);
+    if (!Number.isInteger(sessionId) || sessionId <= 0 || sessionId > 0x7fffffff) {
+      throw new Error(`sessionId must be 1-2147483647, got ${sessionId}`);
+    }
+    splitAddress(relayAddress);
+    this.sessionIdValue = sessionId;
+    this.relayAddressText = relayAddress;
+    this.config = config;
+    this.configAcks = new AckTracker(config.hostAckTimeoutMs, config.hostMaxAckRetries);
+    this.reliable = new AckTracker(config.reliablePacketTimeoutMs, config.reliablePacketMaxRetries);
+    this.socket = new NeonSocket(undefined, config);
+    this.socket.waitBound().catch(() => { });
   }
 
+  /** Called with `(clientId, name, sessionId)` when a client joins or rejoins. */
   setClientConnectCallback(cb: ((clientId: number, name: string, sessionId: number) => void) | null): void {
     this.onClientConnect = cb;
   }
 
+  /** Called with `(name, reason)` when the host denies a connection or reconnection by a known name. */
   setClientDenyCallback(cb: ((name: string, reason: string) => void) | null): void {
     this.onClientDeny = cb;
   }
 
+  /** Called with the client ID when a client disconnects or the relay evicts it. */
   setClientDisconnectCallback(cb: ((clientId: number) => void) | null): void {
     this.onClientDisconnect = cb;
   }
 
+  /** Called with the sender's client ID for every PING received from a client. */
   setPingReceivedCallback(cb: ((clientId: number) => void) | null): void {
     this.onPingReceived = cb;
   }
 
-  setUnhandledPacketCallback(cb: ((packetType: number, senderClientId: number, payload: Buffer) => void) | null): void {
+  /** Called with `(packetType, senderId, payload, sequence)` for every game packet (type `>= 0x10`). */
+  setUnhandledPacketCallback(cb: GamePacketCallback | null): void {
     this.onUnhandledPacket = cb;
   }
 
+  /** Called with the sequence number of a reliable packet that was never acknowledged. */
+  setDeliveryFailedCallback(cb: ((sequence: number) => void) | null): void {
+    this.onDeliveryFailed = cb;
+  }
+
+  /** Sets the game packet types advertised to clients. Without one, an empty registry is sent. */
   setGamePacketRegistry(registry: GamePacketRegistry | null): void {
     this.gamePacketRegistry = registry;
   }
 
-  async start(): Promise<void> {
-    if (this.state !== State.CREATED) throw new Error(`Cannot start from state: ${this.state}`);
-    this.state = State.STARTING;
-    try {
-      await this.socket.waitBound();
-      await this._doStart();
-      this.state = State.RUNNING;
-      this._setupRunLoop();
-    } catch (e) {
-      this.state = State.FAILED;
-      throw e;
-    }
-  }
-
-  async stop(): Promise<void> {
-    if (this.state !== State.RUNNING) throw new Error(`Cannot stop from state: ${this.state}`);
-    this.state = State.STOPPING;
-    try {
-      await this._doStop();
-    } finally {
-      this.state = State.STOPPED;
-    }
-  }
-
-  async startAndRun(): Promise<void> {
-    await this.start();
-  }
-
-  get isRunning(): boolean {
-    return this.state === State.RUNNING;
-  }
-
-  localAddress(): Address {
-    return this.socket.localAddress();
-  }
-
-  private async _doStart(): Promise<void> {
-    if (this.config.isDtlsEnabled) {
+  protected async doStart(): Promise<void> {
+    await this.socket.waitBound();
+    const relay = await parseAddress(this.relayAddressText);
+    this.relayAddr = relay;
+    this.socket.setExpectedPeer(relay);
+    const cfg = this.config;
+    if (cfg.isDtlsEnabled) {
       await this.socket.performClientHandshake(
-        this.config.dtlsConfig!,
-        this.relayAddr,
-        this.config.clientConnectionTimeoutMs
+        cfg.dtlsConfig!,
+        relay,
+        cfg.clientConnectionTimeoutMs,
+        splitAddress(this.relayAddressText).host,
       );
     }
-
-    const hostToken = randomBytes(8).readBigUInt64LE(0);
-    this.clientTokens.set(1, hostToken);
-
     this.socket.sendPacket(
-      makePacket(PacketType.HOST_REGISTER, this._nextSeq(), 1, 0, {
-        sessionId: this.sessionId,
-        hostToken,
-      }),
-      this.relayAddr
+      makePacket(PacketType.HOST_REGISTER, this.nextSeq(), 1, 0, { sessionId: this.sessionIdValue, hostToken: newToken() }),
+      relay
     );
-
-    await this._waitForPacket(
-      (pkt) => {
-        const p = pkt.payload;
-        return "clientId" in p && "token" in p && (p as ConnectAcceptPayload).clientId === 1;
-      },
-      this.config.clientConnectionTimeoutMs,
-      "Relay registration timed out"
-    );
-  }
-
-  private async _doStop(): Promise<void> {
-    if (this.ackInterval) {
-      clearInterval(this.ackInterval);
-      this.ackInterval = null;
-    }
-
-    const notice: DisconnectNoticePayload = { _tag: "disconnect" };
-    try {
-      this.socket.sendPacket(makePacket(PacketType.DISCONNECT_NOTICE, this._nextSeq(), 1, 0, notice), this.relayAddr);
-    } catch {}
-
-    const deadline = Date.now() + this.config.hostGracefulShutdownTimeoutMs;
-    while (this.ackMachine.hasPending && Date.now() < deadline) {
-      this._checkPendingAcks();
-      await _sleep(10);
-    }
-
-    this.socket.close();
-  }
-
-  private _setupRunLoop(): void {
-    this.socket.on("packet", (pkt: NeonPacket) => this._handlePacket(pkt));
-    this.ackInterval = setInterval(() => this._checkPendingAcks(), this.config.hostProcessingLoopSleepMs);
-    if (this.ackInterval.unref) this.ackInterval.unref();
-  }
-
-  private _handlePacket(pkt: NeonPacket): void {
-    if (this.state !== State.RUNNING) return;
-    const { header, payload } = pkt;
-    if (isConnectRequest(payload)) {
-      this._handleConnectRequest(payload, header);
-    } else if (isReconnectRequest(payload)) {
-      this._handleReconnectRequest(payload);
-    } else if (isPing(payload)) {
-      this._handlePing(payload.timestamp, header.clientId);
-    } else if (isAck(payload)) {
-      this._handleAck(payload);
-    } else if (isDisconnectNotice(payload)) {
-      this._handleDisconnect(header.clientId);
-    } else {
-      const raw = isGamePacket(payload) ? (payload as GamePacketPayload).payload : Buffer.alloc(0);
-      this.onUnhandledPacket?.(header.packetType, header.clientId, raw);
-    }
-  }
-
-  private _handleConnectRequest(req: { name: string; sessionId: number }, header: NeonPacket["header"]): void {
-    if (this.connectedClients.size >= this.config.maxClientsPerSession) {
-      this._sendDeny(req.name, "Session full");
-      return;
-    }
-    if (this.connectedNames.has(req.name)) {
-      this._sendDeny(req.name, "Name taken");
-      return;
-    }
-
-    const cid = this._nextClientId();
-    if (cid === null) {
-      this._sendDeny(req.name, "Server full");
-      return;
-    }
-
-    const token = randomBytes(8).readBigUInt64LE(0);
-    this.connectedClients.set(cid, req.name);
-    this.connectedNames.set(req.name, cid);
-    this.clientTokens.set(cid, token);
-
-    const accept: ConnectAcceptPayload = { clientId: cid, sessionId: this.sessionId, token };
-    this.socket.sendPacket(makePacket(PacketType.CONNECT_ACCEPT, this._nextSeq(), 1, 0, accept), this.relayAddr);
-
-    this.onClientConnect?.(cid, req.name, this.sessionId);
-
-    const cfgSeq = this._nextSeq();
-    const cfgPayload: SessionConfigPayload = {
-      version: VERSION,
-      tickRate: this.config.hostSessionTickRate,
-      maxPacketSize: this.config.hostSessionMaxPacketSize,
-    };
-    const cfgPkt = makePacket(PacketType.SESSION_CONFIG, cfgSeq, 1, cid, cfgPayload);
-    this.socket.sendPacket(cfgPkt, this.relayAddr);
-    this.ackMachine.track(cfgSeq, cfgPkt);
-    this.seqToClient.set(cfgSeq, cid);
-
-    const registry: PacketTypeRegistryPayload =
-      this.gamePacketRegistry && !this.gamePacketRegistry.isEmpty
-        ? this.gamePacketRegistry.buildRegistry()
-        : { entries: [] };
-    this.socket.sendPacket(
-      makePacket(PacketType.PACKET_TYPE_REGISTRY, this._nextSeq(), 1, cid, registry),
-      this.relayAddr
-    );
-  }
-
-  private _handleReconnectRequest(req: { token: bigint; previousClientId: number }): void {
-    const prevId = req.previousClientId;
-    const dc = this.disconnectedClients.get(prevId);
-    if (!dc) {
-      this._sendDeny("", "Reconnect denied");
-      return;
-    }
-    if (dc.token !== req.token) {
-      this._sendDeny(dc.name, "Reconnect denied");
-      return;
-    }
-    if (Date.now() - dc.disconnectedAt > this.config.hostSessionTokenTimeoutMs) {
-      this.disconnectedClients.delete(prevId);
-      this._sendDeny(dc.name, "Token expired");
-      return;
-    }
-
-    this.disconnectedClients.delete(prevId);
-    const newToken = randomBytes(8).readBigUInt64LE(0);
-    this.connectedClients.set(prevId, dc.name);
-    this.connectedNames.set(dc.name, prevId);
-    this.clientTokens.set(prevId, newToken);
-
-    const accept: ConnectAcceptPayload = { clientId: prevId, sessionId: this.sessionId, token: newToken };
-    this.socket.sendPacket(makePacket(PacketType.CONNECT_ACCEPT, this._nextSeq(), 1, 0, accept), this.relayAddr);
-    this.onClientConnect?.(prevId, dc.name, this.sessionId);
-  }
-
-  private _handlePing(timestamp: bigint, senderId: number): void {
-    const pong: PongPayload = { originalTimestamp: timestamp };
-    this.socket.sendPacket(makePacket(PacketType.PONG, this._nextSeq(), 1, senderId, pong), this.relayAddr);
-    this.onPingReceived?.(senderId);
-  }
-
-  private _handleAck(ack: AckPayload): void {
-    for (const seq of ack.sequences) {
-      this.ackMachine.acknowledge(seq);
-      this.seqToClient.delete(seq);
-    }
-  }
-
-  private _handleDisconnect(clientId: number): void {
-    const name = this.connectedClients.get(clientId);
-    if (!name) return;
-    this.connectedClients.delete(clientId);
-    this.connectedNames.delete(name);
-    const token = this.clientTokens.get(clientId) ?? 0n;
-    this.disconnectedClients.set(clientId, { name, token, disconnectedAt: Date.now() });
-    for (const [seq, cid] of [...this.seqToClient]) {
-      if (cid === clientId) this.seqToClient.delete(seq);
-    }
-    this.onClientDisconnect?.(clientId);
-  }
-
-  private _sendDeny(name: string, reason: string): void {
-    if (name) this.onClientDeny?.(name, reason);
-    const deny: ConnectDenyPayload = { reason };
-    this.socket.sendPacket(makePacket(PacketType.CONNECT_DENY, this._nextSeq(), 1, 0, deny), this.relayAddr);
-  }
-
-  private _checkPendingAcks(): void {
-    const { needsRetry, failed } = this.ackMachine.process();
-    for (const seq of needsRetry) {
-      const pkt = this.ackMachine.markResent(seq);
-      if (pkt) this.socket.sendPacket(pkt, this.relayAddr);
-    }
-    for (const seq of failed) {
-      const cid = this.seqToClient.get(seq);
-      this.ackMachine.acknowledge(seq);
-      this.seqToClient.delete(seq);
-      if (cid !== undefined) {
-        this.emit("error", new Error(`SESSION_CONFIG delivery permanently failed for client ${cid}`));
+    const deadline = Date.now() + cfg.clientConnectionTimeoutMs;
+    for (; ;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("Relay registration timed out");
+      const received = this.socket.receivePacket();
+      if (!received) {
+        await this.socket.waitForData(remaining);
+        continue;
+      }
+      const { header, payload } = received.packet;
+      if (header.packetType === PacketType.CONNECT_ACCEPT) {
+        const ca = payload as ConnectAcceptPayload;
+        if (ca.clientId === 1 && ca.sessionId === this.sessionIdValue) {
+          log.info(`Registered with relay for session ${this.sessionIdValue}`);
+          this.lastPingMs = Date.now();
+          return;
+        }
+      } else if (header.packetType === PacketType.CONNECT_DENY) {
+        throw new Error(`Registration denied: ${(payload as ConnectDenyPayload).reason}`);
       }
     }
   }
 
-  private _nextClientId(): number | null {
-    for (let id = 2; id <= 254; id++) {
-      if (!this.connectedClients.has(id) && !this.disconnectedClients.has(id)) return id;
+  protected async doStop(): Promise<void> {
+    const deadline = Date.now() + this.config.hostGracefulShutdownTimeoutMs;
+    while (this.configAcks.hasPending && Date.now() < deadline) {
+      this.processPackets();
+      this.retransmit(Date.now());
+      await new Promise((r) => setTimeout(r, 10));
     }
-    return null;
+    this.socket.sendPacket(
+      makePacket(PacketType.DISCONNECT_NOTICE, this.nextSeq(), 1, 0, { _tag: "disconnect" }),
+      this.relay()
+    );
+    this.socket.close();
   }
 
-  sendPacket(payload: Buffer, packetType: number, destId: number): void {
-    const pkt = makePacket(packetType, this._nextSeq(), 1, destId, { rawByte: packetType, payload });
-    this.socket.sendPacket(pkt, this.relayAddr);
+  /** Starts the host and runs its loop. Resolves when the host stops; rejects if registration fails. */
+  async startAndRun(): Promise<void> {
+    await this.start();
+    await this.loop(
+      this.config.hostProcessingLoopSleepMs,
+      () => {
+        this.processPackets();
+        this.tick(Date.now());
+      },
+      (e) => log.warn(`Unexpected error in host loop; continuing: ${String(e)}`)
+    );
   }
 
-  connectedClientSnapshot(): Map<number, string> {
-    return new Map(this.connectedClients);
+  /** Stops the host if it is running, otherwise just closes its socket. */
+  async close(): Promise<void> {
+    if (this.isRunning) await this.stop();
+    else this.socket.close();
   }
 
-  private _nextSeq(): number {
+  private relay(): Address {
+    if (!this.relayAddr) throw new Error("Host has not started");
+    return this.relayAddr;
+  }
+
+  private processPackets(): void {
+    for (; ;) {
+      const received = this.socket.receivePacket();
+      if (!received) return;
+      this.handlePacket(received.packet);
+    }
+  }
+
+  private tick(now: number): void {
+    this.retransmit(now);
+    this.expireReservations(now);
+    if (now - this.lastPingMs >= this.config.hostPingIntervalMs) {
+      this.lastPingMs = now;
+      this.socket.sendPacket(
+        makePacket(PacketType.PING, this.nextSeq(), 1, 0, { timestamp: BigInt(Date.now()) }),
+        this.relay()
+      );
+    }
+  }
+
+  private handlePacket(pkt: NeonPacket): void {
+    const { header, payload } = pkt;
+    switch (header.packetType) {
+      case PacketType.CONNECT_REQUEST:
+        return this.handleConnectRequest(payload as ConnectRequestPayload);
+      case PacketType.RECONNECT_REQUEST:
+        return this.handleReconnectRequest(payload as ReconnectRequestPayload);
+      case PacketType.PING:
+        return this.handlePing(payload as PingPayload, header.clientId);
+      case PacketType.ACK:
+        for (const seq of (payload as AckPayload).sequences) {
+          this.configAcks.acknowledge(seq);
+          this.reliable.acknowledge(seq);
+        }
+        return;
+      case PacketType.DISCONNECT_NOTICE:
+        return this.handleDisconnect(header.clientId);
+      default:
+        if (header.packetType >= 0x10) {
+          this.onUnhandledPacket?.(header.packetType, header.clientId, (payload as GamePacketPayload).payload, header.sequence);
+        }
+    }
+  }
+
+  private handleConnectRequest(req: ConnectRequestPayload): void {
+    const name = req.name;
+    let reason: string | null = null;
+    if (!isValidName(name)) reason = "Invalid name";
+    else if (this.connected.size >= this.config.maxClientsPerSession) reason = "Session full";
+    else if (this.nameInUse(name)) reason = "Name taken";
+    const id = reason === null ? this.lowestFreeId() : 0;
+    if (reason === null && id === 0) reason = "Session full";
+    if (reason !== null) {
+      this.deny(name, reason, 0);
+      return;
+    }
+    const token = newToken();
+    this.connected.set(id, { name, token });
+    this.duplicates.forget(id);
+    this.admit(id, name, token);
+    log.info(`Client ${id} (${name}) connected to session ${this.sessionIdValue}`);
+  }
+
+  private handleReconnectRequest(req: ReconnectRequestPayload): void {
+    const id = req.previousClientId;
+    const current = this.connected.get(id);
+    const held = this.reserved.get(id);
+    const known = current ?? held;
+    if (req.sessionId !== this.sessionIdValue || !known || known.token !== req.token) {
+      this.deny(known?.name ?? null, "Reconnect denied", id);
+      return;
+    }
+    if (!current && held && Date.now() - held.disconnectedAtMs > this.config.hostSessionTokenTimeoutMs) {
+      this.reserved.delete(id);
+      this.deny(known.name, "Token expired", id);
+      return;
+    }
+    const token = newToken();
+    this.reserved.delete(id);
+    this.connected.set(id, { name: known.name, token });
+    this.configAcks.forgetDestination(id);
+    this.admit(id, known.name, token);
+    log.info(`Client ${id} (${known.name}) reconnected to session ${this.sessionIdValue}`);
+  }
+
+  /** Sends CONNECT_ACCEPT, SESSION_CONFIG and PACKET_TYPE_REGISTRY, then fires the connect callback. */
+  private admit(id: number, name: string, token: bigint): void {
+    const relay = this.relay();
+    this.socket.sendPacket(
+      makePacket(PacketType.CONNECT_ACCEPT, this.nextSeq(), 1, 0, { clientId: id, sessionId: this.sessionIdValue, token }),
+      relay
+    );
+    const cfg = makePacket(PacketType.SESSION_CONFIG, this.nextSeq(), 1, id, {
+      version: VERSION,
+      tickRate: this.config.hostSessionTickRate,
+      maxPacketSize: this.config.hostSessionMaxPacketSize,
+    });
+    this.socket.sendPacket(cfg, relay);
+    this.configAcks.track(cfg, Date.now());
+    const types = this.gamePacketRegistry?.buildRegistry() ?? { entries: [] };
+    this.socket.sendPacket(makePacket(PacketType.PACKET_TYPE_REGISTRY, this.nextSeq(), 1, id, types), relay);
+    this.onClientConnect?.(id, name, this.sessionIdValue);
+  }
+
+  private handlePing(ping: PingPayload, sender: number): void {
+    if (sender === 0) return;
+    this.socket.sendPacket(
+      makePacket(PacketType.PONG, this.nextSeq(), 1, sender, { originalTimestamp: ping.timestamp }),
+      this.relay()
+    );
+    this.onPingReceived?.(sender);
+  }
+
+  private handleDisconnect(id: number): void {
+    const client = this.connected.get(id);
+    if (!client) return;
+    this.connected.delete(id);
+    this.reserved.set(id, { ...client, disconnectedAtMs: Date.now() });
+    this.configAcks.forgetDestination(id);
+    this.reliable.forgetDestination(id);
+    this.onClientDisconnect?.(id);
+    log.info(`Client ${id} (${client.name}) disconnected from session ${this.sessionIdValue}`);
+  }
+
+  private retransmit(now: number): void {
+    const relay = this.relay();
+    const cfg = this.configAcks.process(now);
+    for (const p of cfg.resend) this.socket.sendPacket(p, relay);
+    for (const seq of cfg.failed) log.warn(`SESSION_CONFIG with sequence ${seq} was never acknowledged`);
+    const rel = this.reliable.process(now);
+    for (const p of rel.resend) this.socket.sendPacket(p, relay);
+    for (const seq of rel.failed) this.onDeliveryFailed?.(seq);
+  }
+
+  private expireReservations(now: number): void {
+    for (const [id, r] of [...this.reserved]) {
+      if (now - r.disconnectedAtMs > this.config.hostSessionTokenTimeoutMs) this.reserved.delete(id);
+    }
+  }
+
+  private nameInUse(name: string): boolean {
+    for (const c of this.connected.values()) if (c.name === name) return true;
+    for (const r of this.reserved.values()) if (r.name === name) return true;
+    return false;
+  }
+
+  private lowestFreeId(): number {
+    for (let id = 2; id <= 254; id++) {
+      if (!this.connected.has(id) && !this.reserved.has(id)) return id;
+    }
+    return 0;
+  }
+
+  private deny(name: string | null, reason: string, destId: number): void {
+    this.socket.sendPacket(makePacket(PacketType.CONNECT_DENY, this.nextSeq(), 1, destId, { reason }), this.relay());
+    if (name) this.onClientDeny?.(name, reason);
+  }
+
+  /**
+   * Sends a game packet.
+   *
+   * @param payload payload bytes, at most `hostSessionMaxPacketSize`
+   * @param packetType type byte, `0x10`–`0xFF`
+   * @param destId destination client ID, or 0 to broadcast to every client
+   * @returns the packet's sequence number (0–65535)
+   */
+  sendPacket(payload: Buffer, packetType: number, destId: number): number {
+    const pkt = this.buildGamePacket(payload, packetType, destId);
+    this.socket.sendPacket(pkt, this.relay());
+    return pkt.header.sequence;
+  }
+
+  /**
+   * Sends a game packet to one client and resends it until that client acknowledges it with
+   * `acknowledgePacket`. If it is never acknowledged, the delivery failed callback fires.
+   *
+   * @param destId destination client ID, 2–254
+   * @returns the packet's sequence number (0–65535)
+   */
+  sendReliablePacket(payload: Buffer, packetType: number, destId: number): number {
+    if (!Number.isInteger(destId) || destId < 2 || destId > 254) {
+      throw new Error(`Reliable packets need a single client destination (2-254), got ${destId}`);
+    }
+    const pkt = this.buildGamePacket(payload, packetType, destId);
+    this.socket.sendPacket(pkt, this.relay());
+    this.reliable.track(pkt, Date.now());
+    return pkt.header.sequence;
+  }
+
+  /**
+   * Acknowledges a packet received from `senderId`, so a sender using `sendReliablePacket` stops
+   * resending it.
+   *
+   * @returns `true` the first time this packet is acknowledged, `false` for a duplicate
+   */
+  acknowledgePacket(senderId: number, sequence: number): boolean {
+    this.socket.sendPacket(
+      makePacket(PacketType.ACK, this.nextSeq(), 1, senderId, { sequences: [sequence & 0xffff] }),
+      this.relay()
+    );
+    return this.duplicates.firstTime(senderId, sequence);
+  }
+
+  private buildGamePacket(payload: Buffer, packetType: number, destId: number): NeonPacket {
+    if (!Number.isInteger(packetType) || packetType < 0x10 || packetType > 0xff) {
+      throw new Error("Game packet types must be 0x10-0xFF");
+    }
+    if (!Number.isInteger(destId) || destId < 0 || destId > 254 || destId === 1) {
+      throw new Error(`Invalid destination: ${destId}`);
+    }
+    if (payload.length > this.config.hostSessionMaxPacketSize) {
+      throw new Error(`Payload of ${payload.length} bytes exceeds maxPacketSize ${this.config.hostSessionMaxPacketSize}`);
+    }
+    return {
+      header: buildHeader(packetType, this.nextSeq(), 1, destId),
+      payload: { rawByte: packetType, payload: Buffer.from(payload) },
+    };
+  }
+
+  /** Returns a snapshot of connected clients, client ID to name, ordered by ID. */
+  connectedClients(): Map<number, string> {
+    const ids = [...this.connected.keys()].sort((a, b) => a - b);
+    return new Map(ids.map((id) => [id, this.connected.get(id)!.name]));
+  }
+
+  /** The session this host serves. */
+  get sessionId(): number {
+    return this.sessionIdValue;
+  }
+
+  /** Returns the local address of the host's socket. */
+  localAddress(): Address {
+    return this.socket.localAddress();
+  }
+
+  private nextSeq(): number {
     const seq = this.nextSequence & 0xffff;
     this.nextSequence++;
     return seq;
   }
-
-  private _waitForPacket(
-    predicate: (pkt: NeonPacket) => boolean,
-    timeoutMs: number,
-    timeoutMessage: string
-  ): Promise<NeonPacket> {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.socket.off("packet", handler);
-        reject(new Error(timeoutMessage));
-      }, timeoutMs);
-
-      const handler = (pkt: NeonPacket) => {
-        if (predicate(pkt)) {
-          clearTimeout(timer);
-          this.socket.off("packet", handler);
-          resolve(pkt);
-        }
-      };
-      this.socket.on("packet", handler);
-    });
-  }
-}
-
-function _sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

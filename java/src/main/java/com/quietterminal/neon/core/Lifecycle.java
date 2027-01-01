@@ -1,10 +1,13 @@
 package com.quietterminal.neon.core;
 
 /**
- * Lifecycle contract for Neon components that have a distinct startup and shutdown sequence.
+ * Lifecycle contract for Neon components that have a distinct startup and
+ * shutdown sequence.
  *
- * <p>State transitions: {@code CREATED → STARTING → RUNNING} on successful start;
- * {@code RUNNING → STOPPING → STOPPED} on successful stop. Any exception during a transition
+ * <p>
+ * State transitions: {@code CREATED → STARTING → RUNNING} on successful start;
+ * {@code RUNNING → STOPPING → STOPPED} on successful stop. Any exception during
+ * a transition
  * moves the component to {@code FAILED}.
  */
 public interface Lifecycle {
@@ -36,6 +39,8 @@ public interface Lifecycle {
     /** Returns the current lifecycle state. */
     State getState();
 
-    /** Returns {@code true} if the component is in the {@link State#RUNNING} state. */
+    /**
+     * Returns {@code true} if the component is in the {@link State#RUNNING} state.
+     */
     boolean isRunning();
 }

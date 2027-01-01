@@ -413,17 +413,17 @@ a { color: var(--link); }
   <nav id="sidebar">
     <a href="index.html">Overview</a>
     <div class="nav-section">Classes</div>
-<a href="BatchAckManager.html">BatchAckManager</a>
 <a href="DtlsConfig.html">DtlsConfig</a>
 <a href="GamePacketRegistry.html">GamePacketRegistry</a>
 <a href="NeonClient.html">NeonClient</a>
 <a href="NeonConfig.html">NeonConfig</a>
 <a href="NeonHost.html">NeonHost</a>
+<a href="NeonLifecycle.html">NeonLifecycle</a>
 <a href="NeonRelay.html">NeonRelay</a>
-<a href="ReliablePacketManager.html">ReliablePacketManager</a>
-<a href="neon_client_runner.html">neon_client_runner</a>
-<a href="neon_host_runner.html">neon_host_runner</a>
+<a href="behaviour_runner.html">behaviour_runner</a>
+<a href="config_cases.html">config_cases</a>
 <a href="plugin.html">plugin</a>
+<a href="run_tests.html">run_tests</a>
   </nav>
   <main>
 <div class="index-header">
@@ -432,7 +432,7 @@ a { color: var(--link); }
 </div>
 <table class="class-index-table">
 <thead><tr><th>Class</th><th>Extends</th><th>Description</th></tr></thead>
-<tbody><tr><td><a class="class-link" href="BatchAckManager.html">BatchAckManager</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Queues inbound sequence numbers and flushes them as a single ACK packet.</td></tr><tr><td><a class="class-link" href="DtlsConfig.html">DtlsConfig</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">TLS/DTLS configuration for encrypted relay connections.</td></tr><tr><td><a class="class-link" href="GamePacketRegistry.html">GamePacketRegistry</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Registry of game-specific packet type IDs, names, and descriptions.</td></tr><tr><td><a class="class-link" href="NeonClient.html">NeonClient</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Connects to a game session through a NeonRelay as a client.</td></tr><tr><td><a class="class-link" href="NeonConfig.html">NeonConfig</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Shared configuration for NeonClient, NeonHost, and NeonRelay.</td></tr><tr><td><a class="class-link" href="NeonHost.html">NeonHost</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Manages a game session as the host, connected through a NeonRelay.</td></tr><tr><td><a class="class-link" href="NeonRelay.html">NeonRelay</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">UDP/DTLS relay server that routes packets between hosts and clients.</td></tr><tr><td><a class="class-link" href="ReliablePacketManager.html">ReliablePacketManager</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Tracks outbound reliable packets and retransmits them on timeout.</td></tr><tr><td><a class="class-link" href="neon_client_runner.html">neon_client_runner</a></td><td><span class="extends-col">extends SceneTree</span></td><td class="doc-col">Compliance test client runner.</td></tr><tr><td><a class="class-link" href="neon_host_runner.html">neon_host_runner</a></td><td><span class="extends-col">extends SceneTree</span></td><td class="doc-col">Compliance test host runner.</td></tr><tr><td><a class="class-link" href="plugin.html">plugin</a></td><td><span class="extends-col">extends EditorPlugin</span></td><td class="doc-col">Registers the QTI Neon addon with the Godot editor.</td></tr></tbody>
+<tbody><tr><td><a class="class-link" href="DtlsConfig.html">DtlsConfig</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">TLS/DTLS configuration for encrypted relay connections.</td></tr><tr><td><a class="class-link" href="GamePacketRegistry.html">GamePacketRegistry</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Application-defined game packet types, advertised to clients in a</td></tr><tr><td><a class="class-link" href="NeonClient.html">NeonClient</a></td><td><span class="extends-col">extends NeonLifecycle</span></td><td class="doc-col">Client: joins a session through a NeonRelay.</td></tr><tr><td><a class="class-link" href="NeonConfig.html">NeonConfig</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Configuration shared by NeonRelay, NeonHost and NeonClient.</td></tr><tr><td><a class="class-link" href="NeonHost.html">NeonHost</a></td><td><span class="extends-col">extends NeonLifecycle</span></td><td class="doc-col">Session host: registers a session with a NeonRelay and admits clients.</td></tr><tr><td><a class="class-link" href="NeonLifecycle.html">NeonLifecycle</a></td><td><span class="extends-col">extends RefCounted</span></td><td class="doc-col">Lifecycle shared by NeonRelay, NeonHost and NeonClient.</td></tr><tr><td><a class="class-link" href="NeonRelay.html">NeonRelay</a></td><td><span class="extends-col">extends NeonLifecycle</span></td><td class="doc-col">Relay server: routes packets between session hosts and clients.</td></tr><tr><td><a class="class-link" href="behaviour_runner.html">behaviour_runner</a></td><td><span class="extends-col">extends SceneTree</span></td><td class="doc-col">Behaviour runner for the GDScript implementation; see conformance/runners/README.md.</td></tr><tr><td><a class="class-link" href="config_cases.html">config_cases</a></td><td></td><td class="doc-col">Generated from the shared config field table.</td></tr><tr><td><a class="class-link" href="plugin.html">plugin</a></td><td><span class="extends-col">extends EditorPlugin</span></td><td class="doc-col">Registers the QTI Neon addon with the Godot editor.</td></tr><tr><td><a class="class-link" href="run_tests.html">run_tests</a></td><td><span class="extends-col">extends SceneTree</span></td><td class="doc-col">Headless test runner for the QTI Neon GDScript implementation.</td></tr></tbody>
 </table></main>
 </div>
 </body>

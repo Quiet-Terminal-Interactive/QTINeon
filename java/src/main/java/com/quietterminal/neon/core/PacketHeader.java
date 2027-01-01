@@ -6,9 +6,14 @@ import java.nio.ByteOrder;
 /**
  * Immutable 8-byte little-endian packet header for the Neon wire format.
  *
- * <p>Layout: {@code magic(2) version(1) packetType(1) sequence(2) clientId(1) destinationId(1)}.
- * The {@code magic} field must equal {@link #MAGIC} ({@code 0x4E45} / "NE");
- * packets with any other value are rejected during deserialization.
+ * <p>
+ * Layout:
+ * {@code magic(2) version(1) packetType(1) sequence(2) clientId(1) destinationId(1)}.
+ * The {@code magic} field must equal {@link #MAGIC} ({@code 0x4E45} / "NE") and
+ * the
+ * {@code version} field must equal {@link #VERSION}; packets with any other
+ * value are rejected
+ * during deserialization.
  */
 public record PacketHeader(
         short magic,
@@ -54,6 +59,9 @@ public record PacketHeader(
         short sequence = buf.getShort();
         byte clientId = buf.get();
         byte destinationId = buf.get();
+        if (version != VERSION) {
+            throw new IllegalArgumentException("Unsupported protocol version: " + (version & 0xFF));
+        }
         return new PacketHeader(magic, version, packetType, sequence, clientId, destinationId);
     }
 }

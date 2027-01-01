@@ -1,427 +1,439 @@
-## Manages a game session as the host, connected through a [NeonRelay].
+## Session host: registers a session with a [NeonRelay] and admits clients.
 ##
-## Create a [NeonHost], register callbacks, then call [method start_and_run] (blocking) or
-## [method start] followed by a manual loop calling [method process_packets].
-## The host handles client connection, reconnection, session config delivery, and ACK tracking.
+## The host assigns client IDs and reconnect tokens, delivers [code]SESSION_CONFIG[/code]
+## reliably, answers pings and hands game packets to the application. Its behaviour is the
+## same in every QTI Neon implementation; see ARCHITECTURE.md.
+## [codeblock]
+## var host := NeonHost.new(42, "relay.example.com:7777")
+## host.set_client_connect_callback(func(id: int, name: String, sid: int) -> void: print(name, " joined"))
+## host.set_unhandled_packet_callback(func(type: int, from: int, payload: PackedByteArray, seq: int) -> void: pass)
+## var thread := Thread.new()
+## thread.start(host.start_and_run)
+## [/codeblock]
+## Instead of [method start_and_run] you can call [method start] and then
+## [method process_packets] from your own loop. Callbacks run on the thread that processes packets.
 class_name NeonHost
-extends RefCounted
+extends NeonLifecycle
 
 const _Proto = preload("res://addons/qti_neon/_protocol.gd")
-const _SockMod = preload("res://addons/qti_neon/_socket.gd")
-const _AckMod = preload("res://addons/qti_neon/_ack.gd")
+const _Socket = preload("res://addons/qti_neon/_socket.gd")
+const _Ack = preload("res://addons/qti_neon/_ack.gd")
 
 var _session_id: int
 var _relay_address: String
+var _relay: Dictionary = {}
 var _config: NeonConfig
-
-var _socket: _SockMod = null
-var _running: bool = false
+var _init_error: String = ""
+var _socket: _Socket
+var _config_acks: _Ack
+var _reliable: _Ack
+var _duplicates := _Ack.DuplicateFilter.new()
 var _sequence: int = 0
-var _next_client_id: int = 2
+var _seq_mutex := Mutex.new()
+var _last_ping_ms: int = 0
 
-var _mutex: Mutex = Mutex.new()
+var _clients_mutex := Mutex.new()
+var _connected: Dictionary = {}
+var _reserved: Dictionary = {}
 
-var _connected_clients: Dictionary = {}
-var _disconnected_clients: Dictionary = {}
-var _connected_names: Dictionary = {}
-var _seq_to_client: Dictionary = {}
+var _client_connect_callback := Callable()
+var _client_deny_callback := Callable()
+var _client_disconnect_callback := Callable()
+var _ping_received_callback := Callable()
+var _unhandled_packet_callback := Callable()
+var _delivery_failed_callback := Callable()
+var _registry: GamePacketRegistry = null
 
-var _crypto: Crypto = Crypto.new()
 
-## Called when a client completes the connection handshake.
-## [param cid] The assigned client ID.
-## [param name] The player name supplied by the client.
-## [param sid] The session ID.
-var client_connect_callback: Callable = Callable()
-
-## Called when a client disconnects or times out.
-## [param cid] The client ID.
-## [param name] The player name.
-var client_disconnect_callback: Callable = Callable()
-
-## Called for any received game packet not consumed by the host internally.
-## [param type_byte] The packet type byte.
-## [param sender] The client ID of the sender.
-## [param payload] The raw packet payload bytes.
-var unhandled_packet_callback: Callable = Callable()
-
-## Optional packet type registry sent to clients when they connect.
-var packet_registry: GamePacketRegistry = null
-
-## Creates a new host for the given session.
-## [param session_id] Identifies this session on the relay.
-## [param relay_address] The relay address in [code]host:port[/code] format.
-## [param config] Optional configuration; defaults are used if [code]null[/code].
+## Creates a host for [param session_id] (which must be positive) that registers with
+## [param relay_address] ([code]"host:port"[/code]). A [code]null[/code] config uses the
+## defaults. An invalid argument or config makes [method start] fail.
 func _init(session_id: int, relay_address: String, config: NeonConfig = null) -> void:
 	_session_id = session_id
 	_relay_address = relay_address
 	_config = config if config != null else NeonConfig.new()
+	if session_id <= 0 or session_id > 0x7FFFFFFF:
+		_init_error = "session_id must be 1-2147483647, got %d" % session_id
+	elif not _config.validate().is_empty():
+		_init_error = "invalid config: " + _config.validate()
+	elif _Socket.split_address(relay_address).is_empty():
+		_init_error = "invalid relay address '%s'" % relay_address
+	if not _init_error.is_empty():
+		push_error("NeonHost: " + _init_error)
+	_socket = _Socket.new(_config)
+	_config_acks = _Ack.new(_config.host_ack_timeout_ms, _config.host_max_ack_retries)
+	_reliable = _Ack.new(_config.reliable_packet_timeout_ms, _config.reliable_packet_max_retries)
 
-## Sets the callback invoked when a client connects.
-## [param cb] A [code]Callable[/code] taking [code](cid: int, name: String, sid: int)[/code].
+
+func _component_name() -> String:
+	return "NeonHost"
+
+
+## Sets the callback fired with [code](client_id: int, name: String, session_id: int)[/code]
+## when a client joins or rejoins.
 func set_client_connect_callback(cb: Callable) -> void:
-	client_connect_callback = cb
+	_client_connect_callback = cb
 
-## Sets the callback invoked when a client disconnects.
-## [param cb] A [code]Callable[/code] taking [code](cid: int, name: String)[/code].
+
+## Sets the callback fired with [code](name: String, reason: String)[/code] when the host
+## denies a connection or reconnection by a known name.
+func set_client_deny_callback(cb: Callable) -> void:
+	_client_deny_callback = cb
+
+
+## Sets the callback fired with [code](client_id: int)[/code] when a client disconnects or the
+## relay evicts it.
 func set_client_disconnect_callback(cb: Callable) -> void:
-	client_disconnect_callback = cb
+	_client_disconnect_callback = cb
 
-## Sets the callback invoked for unhandled game packets.
-## [param cb] A [code]Callable[/code] taking [param type_byte], [param sender], and [param payload].
+
+## Sets the callback fired with [code](client_id: int)[/code] for every PING from a client.
+func set_ping_received_callback(cb: Callable) -> void:
+	_ping_received_callback = cb
+
+
+## Sets the callback fired with [code](type: int, sender: int, payload: PackedByteArray, sequence: int)[/code]
+## for every game packet (type 0x10 and above). Pass [param sequence] to [method acknowledge_packet]
+## when the sender used [code]send_reliable_packet[/code].
 func set_unhandled_packet_callback(cb: Callable) -> void:
-	unhandled_packet_callback = cb
+	_unhandled_packet_callback = cb
 
-## Starts the host and blocks in the processing loop until [method stop] is called.
-##
-## Equivalent to calling [method start] then looping [method process_packets].
-## Run on a dedicated thread.
-func start_and_run() -> void:
-	if not _do_start():
-		return
-	while _running:
-		process_packets()
-		_check_pending_acks()
-		_evict_expired_tokens()
-		OS.delay_msec(_config.host_processing_loop_sleep_ms)
-	_socket.close()
 
-## Connects to the relay and registers this session without blocking.
-##
-## Returns [code]true[/code] on success. After this returns, call [method process_packets]
-## in a loop to handle incoming connections.
-func start() -> bool:
-	return _do_start()
+## Sets the callback fired with [code](sequence: int)[/code] when a reliable packet is never acknowledged.
+func set_delivery_failed_callback(cb: Callable) -> void:
+	_delivery_failed_callback = cb
 
-func _do_start() -> bool:
-	var colon := _relay_address.rfind(":")
-	if colon == -1:
-		push_error("NeonHost: invalid relay address '%s'" % _relay_address)
-		return false
-	var relay_host := _relay_address.left(colon)
-	var relay_port := int(_relay_address.substr(colon + 1))
 
-	_socket = _SockMod.new()
-	var err := _socket.open(relay_host, relay_port, _config.dtls_config)
-	if err != OK:
-		push_error("NeonHost: socket open failed: " + error_string(err))
-		return false
+## Sets the game packet types advertised to clients. Without one, an empty registry is sent.
+func set_game_packet_registry(registry: GamePacketRegistry) -> void:
+	_registry = registry
 
-	if not _socket.wait_for_handshake(_config.client_connection_timeout_ms):
-		push_error("NeonHost: DTLS handshake timed out")
-		_socket.close()
-		return false
 
-	var host_token := _random_token()
-	var reg_payload := _Proto.build_host_register(_session_id, host_token)
-	var reg_pkt := _Proto.build_packet(
-		_Proto.PT_HOST_REGISTER, _next_seq(), 1, 0, reg_payload)
-	_socket.send(reg_pkt)
-
+func _do_start() -> String:
+	if not _init_error.is_empty():
+		return _init_error
+	_relay = _Socket.parse_address(_relay_address)
+	if _relay.is_empty():
+		return "cannot resolve relay address '%s'" % _relay_address
+	var error := _socket.open(_relay, _config.client_connection_timeout_ms)
+	if not error.is_empty():
+		return error
+	_send(_Proto.PT_HOST_REGISTER, _next_seq(), 0,
+		{"session_id": _session_id, "host_token": _random_token()})
 	var deadline := Time.get_ticks_msec() + _config.client_connection_timeout_ms
-	while Time.get_ticks_msec() < deadline:
-		var data := _socket.receive()
-		if data.size() >= _Proto.HEADER_SIZE:
-			var hdr := _Proto.parse_header(data)
-			if not hdr.is_empty() and hdr["type"] == _Proto.PT_CONNECT_ACCEPT:
-				var pl := _Proto.parse_connect_accept(_Proto.payload_of(data))
-				if not pl.is_empty() and pl["client_id"] == 1:
-					_running = true
-					return true
-		OS.delay_msec(5)
+	while true:
+		var remaining := deadline - Time.get_ticks_msec()
+		if remaining <= 0:
+			_socket.close()
+			return "relay registration timed out"
+		var packet := _socket.receive_packet_timeout(remaining)
+		if packet.is_empty():
+			continue
+		var p: Dictionary = packet["payload"]
+		if packet["type"] == _Proto.PT_CONNECT_ACCEPT and p["client_id"] == 1 and p["session_id"] == _session_id:
+			_last_ping_ms = Time.get_ticks_msec()
+			print_verbose("NeonHost: registered session %d" % _session_id)
+			return ""
+		if packet["type"] == _Proto.PT_CONNECT_DENY:
+			_socket.close()
+			return "registration denied: " + str(p["reason"])
+	return ""
 
-	push_error("NeonHost: registration timed out")
+
+func _do_stop() -> String:
+	var deadline := Time.get_ticks_msec() + _config.host_graceful_shutdown_timeout_ms
+	while _config_acks.has_pending() and Time.get_ticks_msec() < deadline:
+		_process_incoming()
+		_retransmit(Time.get_ticks_msec())
+		OS.delay_msec(10)
+	_send(_Proto.PT_DISCONNECT_NOTICE, _next_seq(), 0, {})
 	_socket.close()
+	return ""
+
+
+## Stops the host if it is running, otherwise just closes its socket.
+func close() -> void:
+	if is_running():
+		stop()
+	else:
+		_socket.close()
+
+
+## Registers with the relay and runs the host loop until [method stop] is called.
+## Run it on a dedicated thread.
+func start_and_run() -> void:
+	if not start():
+		return
+	while is_running():
+		process_packets()
+		OS.delay_msec(_config.host_processing_loop_sleep_ms)
+
+
+## Handles every waiting packet, then resends unacknowledged packets, expires reconnect
+## reservations and sends the relay keepalive. Called by [method start_and_run].
+func process_packets() -> void:
+	if not is_running():
+		return
+	_process_incoming()
+	var now := Time.get_ticks_msec()
+	_retransmit(now)
+	_expire_reservations(now)
+	if now - _last_ping_ms >= _config.host_ping_interval_ms:
+		_last_ping_ms = now
+		_send(_Proto.PT_PING, _next_seq(), 0, {"timestamp": _Proto.now_unix_ms()})
+
+
+## Returns the session this host serves.
+func get_session_id() -> int:
+	return _session_id
+
+
+## Returns the local UDP port of the host's socket.
+func get_local_port() -> int:
+	return _socket.local_port()
+
+
+## Returns the connected clients as an ordered [Dictionary] of client ID to name.
+func connected_clients() -> Dictionary:
+	_clients_mutex.lock()
+	var ids := _connected.keys()
+	ids.sort()
+	var out := {}
+	for id in ids:
+		out[id] = _connected[id]["name"]
+	_clients_mutex.unlock()
+	return out
+
+
+func _process_incoming() -> void:
+	while true:
+		var packet := _socket.receive_packet()
+		if packet.is_empty():
+			return
+		_handle_packet(packet)
+
+
+func _handle_packet(packet: Dictionary) -> void:
+	var p: Dictionary = packet["payload"]
+	var sender: int = packet["client_id"]
+	match int(packet["type"]):
+		_Proto.PT_CONNECT_REQUEST:
+			_handle_connect_request(p)
+		_Proto.PT_RECONNECT_REQUEST:
+			_handle_reconnect_request(p)
+		_Proto.PT_PING:
+			if sender != 0:
+				_send(_Proto.PT_PONG, _next_seq(), sender, {"original_timestamp": p["timestamp"]})
+				if _ping_received_callback.is_valid():
+					_ping_received_callback.call(sender)
+		_Proto.PT_ACK:
+			for seq in p["sequences"]:
+				_config_acks.acknowledge(seq)
+				_reliable.acknowledge(seq)
+		_Proto.PT_DISCONNECT_NOTICE:
+			_handle_disconnect(sender)
+		var t when _Proto.is_game_packet(t):
+			if _unhandled_packet_callback.is_valid():
+				_unhandled_packet_callback.call(t, sender, p["payload"], packet["sequence"])
+
+
+func _handle_connect_request(req: Dictionary) -> void:
+	var name: String = req["name"]
+	var reason := ""
+	var id := 0
+	_clients_mutex.lock()
+	if not _Proto.is_valid_name(name):
+		reason = "Invalid name"
+	elif _connected.size() >= _config.max_clients_per_session:
+		reason = "Session full"
+	elif _name_in_use(name):
+		reason = "Name taken"
+	else:
+		id = _lowest_free_id()
+		if id == 0:
+			reason = "Session full"
+	if not reason.is_empty():
+		_clients_mutex.unlock()
+		_deny(name, reason, 0)
+		return
+	var token := _random_token()
+	_connected[id] = {"name": name, "token": token}
+	_clients_mutex.unlock()
+	_duplicates.forget(id)
+	_admit(id, name, token)
+	print_verbose("NeonHost: client %d (%s) connected" % [id, name])
+
+
+func _handle_reconnect_request(req: Dictionary) -> void:
+	var id: int = req["previous_client_id"]
+	_clients_mutex.lock()
+	var known: Variant = _connected.get(id, _reserved.get(id))
+	var known_name: String = known["name"] if known != null else ""
+	if req["session_id"] != _session_id or known == null or known["token"] != req["token"]:
+		_clients_mutex.unlock()
+		_deny(known_name, "Reconnect denied", id)
+		return
+	if not _connected.has(id) and \
+			Time.get_ticks_msec() - int(known["disconnected_at"]) > _config.host_session_token_timeout_ms:
+		_reserved.erase(id)
+		_clients_mutex.unlock()
+		_deny(known_name, "Token expired", id)
+		return
+	var token := _random_token()
+	_reserved.erase(id)
+	_connected[id] = {"name": known_name, "token": token}
+	_clients_mutex.unlock()
+	_config_acks.forget_destination(id)
+	_admit(id, known_name, token)
+	print_verbose("NeonHost: client %d (%s) reconnected" % [id, known_name])
+
+
+func _admit(id: int, name: String, token: int) -> void:
+	_send(_Proto.PT_CONNECT_ACCEPT, _next_seq(), 0, {"client_id": id, "session_id": _session_id, "token": token})
+	var seq := _next_seq()
+	var config_packet := _Proto.encode_packet(_Proto.PT_SESSION_CONFIG, seq, 1, id, {
+		"version": _Proto.PROTO_VERSION,
+		"tick_rate": _config.host_session_tick_rate,
+		"max_packet_size": _config.host_session_max_packet_size,
+	})
+	_socket.send(config_packet)
+	_config_acks.track(seq, id, config_packet, Time.get_ticks_msec())
+	var entries: Array = _registry.descriptors() if _registry != null else []
+	_send(_Proto.PT_PACKET_TYPE_REGISTRY, _next_seq(), id, {"entries": entries})
+	if _client_connect_callback.is_valid():
+		_client_connect_callback.call(id, name, _session_id)
+
+
+func _handle_disconnect(id: int) -> void:
+	_clients_mutex.lock()
+	if not _connected.has(id):
+		_clients_mutex.unlock()
+		return
+	var client: Dictionary = _connected[id]
+	_connected.erase(id)
+	_reserved[id] = {"name": client["name"], "token": client["token"], "disconnected_at": Time.get_ticks_msec()}
+	_clients_mutex.unlock()
+	_config_acks.forget_destination(id)
+	_reliable.forget_destination(id)
+	if _client_disconnect_callback.is_valid():
+		_client_disconnect_callback.call(id)
+	print_verbose("NeonHost: client %d disconnected" % id)
+
+
+func _retransmit(now: int) -> void:
+	var result := _config_acks.process(now)
+	for data in result["resend"]:
+		_socket.send(data)
+	for seq in result["failed"]:
+		push_warning("NeonHost: SESSION_CONFIG %d was never acknowledged" % seq)
+	result = _reliable.process(now)
+	for data in result["resend"]:
+		_socket.send(data)
+	for seq in result["failed"]:
+		if _delivery_failed_callback.is_valid():
+			_delivery_failed_callback.call(seq)
+
+
+func _expire_reservations(now: int) -> void:
+	_clients_mutex.lock()
+	for id in _reserved.keys():
+		if now - int(_reserved[id]["disconnected_at"]) > _config.host_session_token_timeout_ms:
+			_reserved.erase(id)
+	_clients_mutex.unlock()
+
+
+func _name_in_use(name: String) -> bool:
+	for c in _connected.values():
+		if c["name"] == name:
+			return true
+	for r in _reserved.values():
+		if r["name"] == name:
+			return true
 	return false
 
-## Gracefully shuts down the host.
-##
-## Waits up to [code]NeonConfig.host_graceful_shutdown_timeout_ms[/code] for pending ACKs,
-## then sends a disconnect notice to all clients and closes the socket.
-func stop() -> void:
-	if not _running:
-		return
-	_running = false
-	var deadline := Time.get_ticks_msec() + _config.host_graceful_shutdown_timeout_ms
-	while Time.get_ticks_msec() < deadline:
-		_mutex.lock()
-		var all_clear := true
-		for cid in _connected_clients.keys():
-			var ack: _AckMod = _connected_clients[cid]["ack"]
-			if ack.has_pending():
-				all_clear = false
-				break
-		_mutex.unlock()
-		if all_clear:
-			break
-		OS.delay_msec(20)
-	_send_disconnect_notice()
-	if _socket != null:
-		_socket.close()
-		_socket = null
 
-## Returns [code]true[/code] if the host is connected and processing.
-func is_running() -> bool:
-	return _running
-
-## Drains all pending packets from the socket without blocking.
-##
-## Called automatically by [method start_and_run]. Can be called manually if you
-## manage the loop yourself.
-func process_packets() -> void:
-	if not _running:
-		return
-	while true:
-		var data := _socket.receive()
-		if data.size() < _Proto.HEADER_SIZE:
-			break
-		_handle_packet(data)
+func _lowest_free_id() -> int:
+	for id in range(2, 255):
+		if not _connected.has(id) and not _reserved.has(id):
+			return id
+	return 0
 
 
-func _check_pending_acks() -> void:
-	if not _running:
-		return
-	_mutex.lock()
-	var client_ids := _connected_clients.keys()
-	_mutex.unlock()
-	for cid in client_ids:
-		_mutex.lock()
-		if not _connected_clients.has(cid):
-			_mutex.unlock()
-			continue
-		var ack: _AckMod = _connected_clients[cid]["ack"]
-		_mutex.unlock()
-		var failed := ack.check(
-			func(pkt): _socket.send(pkt),
-			_config.host_ack_timeout_ms,
-			_config.host_max_ack_retries
-		)
-		if not failed.is_empty():
-			_mutex.lock()
-			for seq in failed:
-				_seq_to_client.erase(seq)
-			_mutex.unlock()
-			push_warning("NeonHost: SESSION_CONFIG ACK not received from client %d" % cid)
+func _deny(name: String, reason: String, dest: int) -> void:
+	_send(_Proto.PT_CONNECT_DENY, _next_seq(), dest, {"reason": reason})
+	if not name.is_empty() and _client_deny_callback.is_valid():
+		_client_deny_callback.call(name, reason)
 
-func _handle_packet(data: PackedByteArray) -> void:
-	var hdr := _Proto.parse_header(data)
-	if hdr.is_empty():
-		return
-	var payload := _Proto.payload_of(data)
-	var sender: int = hdr["client_id"]
 
-	match hdr["type"]:
-		_Proto.PT_CONNECT_REQUEST:
-			_on_connect_request(payload)
-		_Proto.PT_RECONNECT_REQUEST:
-			_on_reconnect_request(payload)
-		_Proto.PT_DISCONNECT_NOTICE:
-			_on_disconnect_notice(sender)
-		_Proto.PT_ACK:
-			_on_ack(payload)
-		_Proto.PT_PING:
-			_on_ping(payload, sender)
-		_:
-			if _Proto.is_game_packet(hdr["type"]) or hdr["type"] >= _Proto.PT_SESSION_CONFIG:
-				if unhandled_packet_callback.is_valid():
-					unhandled_packet_callback.call(hdr["type"], sender, payload)
+## Sends a game packet of [param type_byte] (0x10-0xFF) to [param dest] (a client ID, or 0 to
+## broadcast to every client). [param data] must be at most
+## [member NeonConfig.host_session_max_packet_size] bytes. Returns the packet's sequence
+## number, or -1 if it was refused.
+func send_packet(data: PackedByteArray, type_byte: int, dest: int) -> int:
+	var built := _build_game_packet(data, type_byte, dest)
+	if built.is_empty():
+		return -1
+	_socket.send(built["bytes"])
+	return built["sequence"]
 
-func _on_connect_request(payload: PackedByteArray) -> void:
-	var p := _Proto.parse_connect_request(payload)
-	if p.is_empty():
-		return
-	var name: String = p["name"]
 
-	_mutex.lock()
-	var already := _connected_names.has(name)
-	if not already:
-		_connected_names[name] = 0
-	_mutex.unlock()
+## Sends a game packet to one client (2-254) and resends it until that client acknowledges it
+## with [code]acknowledge_packet[/code]. If it is never acknowledged, the delivery failed
+## callback fires. Returns the packet's sequence number, or -1 if it was refused.
+func send_reliable_packet(data: PackedByteArray, type_byte: int, dest: int) -> int:
+	if dest < 2 or dest > 254:
+		push_error("NeonHost: reliable packets need a single client destination (2-254), got %d" % dest)
+		return -1
+	var built := _build_game_packet(data, type_byte, dest)
+	if built.is_empty():
+		return -1
+	_socket.send(built["bytes"])
+	_reliable.track(built["sequence"], dest, built["bytes"], Time.get_ticks_msec())
+	return built["sequence"]
 
-	if already:
-		_send_deny("Name already taken")
-		return
 
-	_mutex.lock()
-	var cid := _next_client_id
-	_next_client_id += 1
-	_mutex.unlock()
+## Acknowledges a packet received from [param sender], so a sender using
+## [code]send_reliable_packet[/code] stops resending it. Returns [code]true[/code] the first
+## time this packet is acknowledged and [code]false[/code] for a duplicate.
+func acknowledge_packet(sender: int, sequence: int) -> bool:
+	_send(_Proto.PT_ACK, _next_seq(), sender, {"sequences": [sequence & 0xFFFF]})
+	return _duplicates.first_time(sender, sequence & 0xFFFF)
 
-	_mutex.lock()
-	_connected_names[name] = cid
-	_mutex.unlock()
 
-	var token := _random_token()
-	var ack := _AckMod.new()
-
-	_mutex.lock()
-	_connected_clients[cid] = {
-		"name": name,
-		"token": token,
-		"ack": ack,
-	}
-	_mutex.unlock()
-
-	var accept_payload := _Proto.build_connect_accept(cid, _session_id, token)
-	var accept_pkt := _Proto.build_packet(
-		_Proto.PT_CONNECT_ACCEPT, _next_seq(), 1, 0, accept_payload)
-	_socket.send(accept_pkt)
-
+func _build_game_packet(data: PackedByteArray, type_byte: int, dest: int) -> Dictionary:
+	if not _Proto.is_game_packet(type_byte):
+		push_error("NeonHost: game packet types must be 0x10-0xFF, got 0x%02x" % type_byte)
+		return {}
+	if dest < 0 or dest == 1 or dest > 254:
+		push_error("NeonHost: invalid destination %d" % dest)
+		return {}
+	if data.size() > _config.host_session_max_packet_size:
+		push_error("NeonHost: payload of %d bytes exceeds max_packet_size %d" % [data.size(), _config.host_session_max_packet_size])
+		return {}
 	var seq := _next_seq()
-	var sc_payload := _Proto.build_session_config(
-		1, _config.host_session_tick_rate, _config.host_session_max_packet_size)
-	var sc_pkt := _Proto.build_packet(_Proto.PT_SESSION_CONFIG, seq, 1, cid, sc_payload)
-	_socket.send(sc_pkt)
-	ack.track(seq, sc_pkt)
-	_mutex.lock()
-	_seq_to_client[seq] = cid
-	_mutex.unlock()
+	return {"sequence": seq, "bytes": _Proto.encode_packet(type_byte, seq, 1, dest, {"payload": data})}
 
-	if packet_registry != null:
-		var reg_payload := _Proto.build_packet_type_registry(packet_registry.to_entry_array())
-		var reg_pkt := _Proto.build_packet(
-			_Proto.PT_PACKET_TYPE_REGISTRY, _next_seq(), 1, cid, reg_payload)
-		_socket.send(reg_pkt)
 
-	if client_connect_callback.is_valid():
-		client_connect_callback.call(cid, name, _session_id)
-
-func _on_reconnect_request(payload: PackedByteArray) -> void:
-	var p := _Proto.parse_reconnect_request(payload)
-	if p.is_empty():
+func _send(type_byte: int, seq: int, dest: int, payload: Dictionary) -> void:
+	var data := _Proto.encode_packet(type_byte, seq, 1, dest, payload)
+	if data.is_empty():
+		push_error("NeonHost: could not encode packet type 0x%02x" % type_byte)
 		return
-	var token: int = p["token"]
-	var cid: int = p["previous_client_id"]
+	_socket.send(data)
 
-	_mutex.lock()
-	var dc: Dictionary = _disconnected_clients.get(cid, {})
-	_mutex.unlock()
-
-	if dc.is_empty() or dc["token"] != token:
-		_send_deny("Invalid token")
-		return
-
-	if Time.get_ticks_msec() - dc["disconnected_at"] > _config.host_session_token_timeout_ms:
-		_mutex.lock()
-		_disconnected_clients.erase(cid)
-		_mutex.unlock()
-		_send_deny("Token expired")
-		return
-
-	var name: String = dc["name"]
-	var new_token := _random_token()
-	var ack := _AckMod.new()
-
-	_mutex.lock()
-	_disconnected_clients.erase(cid)
-	_connected_clients[cid] = {"name": name, "token": new_token, "ack": ack}
-	_connected_names[name] = cid
-	_mutex.unlock()
-
-	var accept_payload := _Proto.build_connect_accept(cid, _session_id, new_token)
-	var accept_pkt := _Proto.build_packet(
-		_Proto.PT_CONNECT_ACCEPT, _next_seq(), 1, 0, accept_payload)
-	_socket.send(accept_pkt)
-
-	var seq := _next_seq()
-	var sc_payload := _Proto.build_session_config(
-		1, _config.host_session_tick_rate, _config.host_session_max_packet_size)
-	var sc_pkt := _Proto.build_packet(_Proto.PT_SESSION_CONFIG, seq, 1, cid, sc_payload)
-	_socket.send(sc_pkt)
-	ack.track(seq, sc_pkt)
-	_mutex.lock()
-	_seq_to_client[seq] = cid
-	_mutex.unlock()
-
-	if packet_registry != null:
-		var reg_payload := _Proto.build_packet_type_registry(packet_registry.to_entry_array())
-		var reg_pkt := _Proto.build_packet(
-			_Proto.PT_PACKET_TYPE_REGISTRY, _next_seq(), 1, cid, reg_payload)
-		_socket.send(reg_pkt)
-
-	if client_connect_callback.is_valid():
-		client_connect_callback.call(cid, name, _session_id)
-
-func _on_disconnect_notice(sender: int) -> void:
-	_mutex.lock()
-	var info: Dictionary = _connected_clients.get(sender, {})
-	if not info.is_empty():
-		_connected_clients.erase(sender)
-		var name: String = info["name"]
-		_connected_names.erase(name)
-		for seq in (info["ack"] as _AckMod)._pending.keys():
-			_seq_to_client.erase(seq)
-		_disconnected_clients[sender] = {
-			"name": name,
-			"token": info["token"],
-			"disconnected_at": Time.get_ticks_msec(),
-		}
-	_mutex.unlock()
-	if not info.is_empty() and client_disconnect_callback.is_valid():
-		client_disconnect_callback.call(sender, info["name"])
-
-
-func _on_ack(payload: PackedByteArray) -> void:
-	var p := _Proto.parse_ack(payload)
-	if p.is_empty():
-		return
-	for seq in p["sequences"]:
-		_mutex.lock()
-		var cid: int = _seq_to_client.get(seq, -1)
-		if cid != -1 and _connected_clients.has(cid):
-			(_connected_clients[cid]["ack"] as _AckMod).on_ack(seq)
-		_seq_to_client.erase(seq)
-		_mutex.unlock()
-
-
-func _on_ping(payload: PackedByteArray, sender: int) -> void:
-	var p := _Proto.parse_ping(payload)
-	if p.is_empty():
-		return
-	var pong_payload := _Proto.build_pong(p["timestamp"])
-	var pkt := _Proto.build_packet(
-		_Proto.PT_PONG, _next_seq(), 1, sender, pong_payload)
-	_socket.send(pkt)
-
-## Sends a game packet through the relay.
-##
-## [param data] The raw packet payload.
-## [param type_byte] The game packet type byte (must be >= 0x10).
-## [param dest] The destination client ID, or [code]0[/code] to broadcast to all clients.
-func send_packet(data: PackedByteArray, type_byte: int, dest: int) -> void:
-	var pkt := _Proto.build_packet(type_byte, _next_seq(), 1, dest, data)
-	_socket.send(pkt)
-
-
-func _send_deny(reason: String) -> void:
-	var deny_payload := _Proto.build_connect_deny(reason)
-	var pkt := _Proto.build_packet(
-		_Proto.PT_CONNECT_DENY, _next_seq(), 1, 0, deny_payload)
-	_socket.send(pkt)
-
-
-func _send_disconnect_notice() -> void:
-	var pkt := _Proto.build_packet(
-		_Proto.PT_DISCONNECT_NOTICE, _next_seq(), 1, 0, PackedByteArray())
-	_socket.send(pkt)
 
 func _next_seq() -> int:
+	_seq_mutex.lock()
 	var s := _sequence
 	_sequence = (_sequence + 1) & 0xFFFF
+	_seq_mutex.unlock()
 	return s
 
-func _random_token() -> int:
-	var bytes := _crypto.generate_random_bytes(8)
-	return bytes.decode_s64(0)
 
-func _evict_expired_tokens() -> void:
-	var now := Time.get_ticks_msec()
-	_mutex.lock()
-	var expired: Array = []
-	for cid in _disconnected_clients.keys():
-		var e: Dictionary = _disconnected_clients[cid]
-		if now - e["disconnected_at"] > _config.host_session_token_timeout_ms:
-			expired.append(cid)
-	for cid in expired:
-		_disconnected_clients.erase(cid)
-	_mutex.unlock()
+static func _random_token() -> int:
+	var crypto := Crypto.new()
+	while true:
+		var token := crypto.generate_random_bytes(8).decode_u64(0)
+		if token != 0:
+			return token
+	return 0

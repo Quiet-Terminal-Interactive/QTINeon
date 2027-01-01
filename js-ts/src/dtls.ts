@@ -42,19 +42,34 @@ const LIBSSL_CANDIDATES = [
   "libssl.so.3",
   "/usr/lib/libssl.so.3",
   "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+  "/usr/lib/aarch64-linux-gnu/libssl.so.3",
   "/usr/local/lib/libssl.so.3",
+  "libssl.3.dylib",
+  "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+  "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+  "libssl-3-x64.dll",
+  "libssl-3.dll",
 ];
 
 const LIBCRYPTO_CANDIDATES = [
   "libcrypto.so.3",
   "/usr/lib/libcrypto.so.3",
   "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+  "/usr/lib/aarch64-linux-gnu/libcrypto.so.3",
   "/usr/local/lib/libcrypto.so.3",
+  "libcrypto.3.dylib",
+  "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+  "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+  "libcrypto-3-x64.dll",
+  "libcrypto-3.dll",
 ];
 
 const SSL_FILETYPE_PEM = 1;
+const SSL_CTRL_SET_READ_AHEAD = 41;
 const SSL_VERIFY_NONE = 0;
 const SSL_VERIFY_PEER = 1;
+const SSL_ERROR_WANT_READ = 2;
+const SSL_ERROR_WANT_WRITE = 3;
 
 interface OpenSSLBindings {
   DTLS_server_method(): unknown;
@@ -71,7 +86,9 @@ interface OpenSSLBindings {
   SSL_set_bio(ssl: unknown, rbio: unknown, wbio: unknown): void;
   SSL_set_accept_state(ssl: unknown): void;
   SSL_set_connect_state(ssl: unknown): void;
+  SSL_set1_host(ssl: unknown, name: string): number;
   SSL_do_handshake(ssl: unknown): number;
+  SSL_get_error(ssl: unknown, ret: number): number;
   SSL_is_init_finished(ssl: unknown): number;
   SSL_read(ssl: unknown, buf: Buffer, num: number): number;
   SSL_write(ssl: unknown, buf: Buffer, num: number): number;
@@ -100,13 +117,13 @@ function getBindings(): OpenSSLBindings {
     for (const path of candidates) {
       try {
         return koffi.load(path);
-      } catch {}
+      } catch { }
     }
-    throw new Error(`Could not load OpenSSL library. Tried: ${candidates.join(", ")}`);
+    throw new Error(`Could not load OpenSSL 3. Tried: ${candidates.join(", ")}`);
   }
 
-  const ssl = tryLoad(LIBSSL_CANDIDATES);
   const crypto = tryLoad(LIBCRYPTO_CANDIDATES);
+  const ssl = tryLoad(LIBSSL_CANDIDATES);
 
   const BIO_s_mem = crypto.func("void* BIO_s_mem()");
   const BIO_new = crypto.func("void* BIO_new(void* type)");
@@ -117,7 +134,7 @@ function getBindings(): OpenSSLBindings {
   const DTLS_client_method = ssl.func("void* DTLS_client_method()");
   const SSL_CTX_new = ssl.func("void* SSL_CTX_new(void* method)");
   const SSL_CTX_free = ssl.func("void SSL_CTX_free(void* ctx)");
-  const SSL_CTX_set_read_ahead = ssl.func("void SSL_CTX_set_read_ahead(void* ctx, int yes)");
+  const SSL_CTX_ctrl = ssl.func("long SSL_CTX_ctrl(void* ctx, int cmd, long larg, void* parg)");
   const SSL_CTX_use_certificate_file = ssl.func("int SSL_CTX_use_certificate_file(void* ctx, str file, int type)");
   const SSL_CTX_use_PrivateKey_file = ssl.func("int SSL_CTX_use_PrivateKey_file(void* ctx, str file, int type)");
   const SSL_CTX_set_verify = ssl.func("void SSL_CTX_set_verify(void* ctx, int mode, void* callback)");
@@ -127,7 +144,9 @@ function getBindings(): OpenSSLBindings {
   const SSL_set_bio = ssl.func("void SSL_set_bio(void* ssl, void* rbio, void* wbio)");
   const SSL_set_accept_state = ssl.func("void SSL_set_accept_state(void* ssl)");
   const SSL_set_connect_state = ssl.func("void SSL_set_connect_state(void* ssl)");
+  const SSL_set1_host = ssl.func("int SSL_set1_host(void* ssl, str name)");
   const SSL_do_handshake = ssl.func("int SSL_do_handshake(void* ssl)");
+  const SSL_get_error = ssl.func("int SSL_get_error(void* ssl, int ret)");
   const SSL_is_init_finished = ssl.func("int SSL_is_init_finished(void* ssl)");
   const SSL_read = ssl.func("int SSL_read(void* ssl, void* buf, int num)");
   const SSL_write = ssl.func("int SSL_write(void* ssl, void* buf, int num)");
@@ -139,7 +158,7 @@ function getBindings(): OpenSSLBindings {
     DTLS_client_method: () => DTLS_client_method(),
     SSL_CTX_new: (m) => SSL_CTX_new(m),
     SSL_CTX_free: (c) => SSL_CTX_free(c),
-    SSL_CTX_set_read_ahead: (c, y) => SSL_CTX_set_read_ahead(c, y),
+    SSL_CTX_set_read_ahead: (c, y) => { SSL_CTX_ctrl(c, SSL_CTRL_SET_READ_AHEAD, y, null); },
     SSL_CTX_use_certificate_file: (c, f, t) => SSL_CTX_use_certificate_file(c, f, t) as number,
     SSL_CTX_use_PrivateKey_file: (c, f, t) => SSL_CTX_use_PrivateKey_file(c, f, t) as number,
     SSL_CTX_set_verify: (c, m, cb) => SSL_CTX_set_verify(c, m, cb),
@@ -149,7 +168,9 @@ function getBindings(): OpenSSLBindings {
     SSL_set_bio: (s, r, w) => SSL_set_bio(s, r, w),
     SSL_set_accept_state: (s) => SSL_set_accept_state(s),
     SSL_set_connect_state: (s) => SSL_set_connect_state(s),
+    SSL_set1_host: (s, n) => SSL_set1_host(s, n) as number,
     SSL_do_handshake: (s) => SSL_do_handshake(s) as number,
+    SSL_get_error: (s, r) => SSL_get_error(s, r) as number,
     SSL_is_init_finished: (s) => SSL_is_init_finished(s) as number,
     SSL_read: (s, b, n) => SSL_read(s, b, n) as number,
     SSL_write: (s, b, n) => SSL_write(s, b, n) as number,
@@ -205,8 +226,12 @@ export class DtlsContext {
     this.ctx = ctx;
   }
 
-  newSession(serverSide: boolean): DtlsSession {
-    return new DtlsSession(this.ctx, serverSide, this.bindings);
+  /**
+   * Creates a session. A client session given `serverName` requires the peer certificate to
+   * match it (a host name or IP literal); an insecure context ignores this.
+   */
+  newSession(serverSide: boolean, serverName?: string): DtlsSession {
+    return new DtlsSession(this.ctx, serverSide, this.bindings, serverName);
   }
 
   destroy(): void {
@@ -222,9 +247,12 @@ const _TMP_BUF = Buffer.allocUnsafe(65536);
 export class DtlsSession {
   private ssl: unknown;
   private _ready = false;
+  private _failed = false;
+  /** `Date.now()` of the last datagram received for this session. */
+  lastActive = Date.now();
   private b: OpenSSLBindings;
 
-  constructor(ctx: unknown, serverSide: boolean, bindings: OpenSSLBindings) {
+  constructor(ctx: unknown, serverSide: boolean, bindings: OpenSSLBindings, serverName?: string) {
     this.b = bindings;
     const ssl = bindings.SSL_new(ctx);
     if (!ssl) throw new Error("SSL_new failed");
@@ -242,6 +270,10 @@ export class DtlsSession {
     if (serverSide) {
       bindings.SSL_set_accept_state(ssl);
     } else {
+      if (serverName && bindings.SSL_set1_host(ssl, serverName) !== 1) {
+        bindings.SSL_free(ssl);
+        throw new Error(`Cannot set the expected DTLS peer name ${serverName}`);
+      }
       bindings.SSL_set_connect_state(ssl);
     }
 
@@ -252,29 +284,48 @@ export class DtlsSession {
     return this._ready;
   }
 
+  /**
+   * `true` once the session has hit a fatal error (a failed handshake, a fatal alert or the peer
+   * closing it). A failed session is discarded.
+   */
+  get failed(): boolean {
+    return this._failed;
+  }
+
+  private check(rc: number): void {
+    if (rc > 0) return;
+    const err = this.b.SSL_get_error(this.ssl, rc);
+    if (err !== SSL_ERROR_WANT_READ && err !== SSL_ERROR_WANT_WRITE) this._failed = true;
+  }
+
   initiate(): Buffer {
     this.b.SSL_do_handshake(this.ssl);
     return this._drainOutbound();
   }
 
   receive(data: Buffer): { plaintext: Buffer | null; outbound: Buffer } {
+    this.lastActive = Date.now();
     const rbio = this.b.SSL_get_rbio(this.ssl);
     this.b.BIO_write(rbio, data, data.length);
 
     let plaintext: Buffer | null = null;
 
     if (!this._ready) {
-      this.b.SSL_do_handshake(this.ssl);
+      const rc = this.b.SSL_do_handshake(this.ssl);
       if (this.b.SSL_is_init_finished(this.ssl)) {
         this._ready = true;
+      } else {
+        this.check(rc);
       }
     }
 
-    if (this._ready) {
+    if (this._ready && !this._failed) {
       const n = this.b.SSL_read(this.ssl, _TMP_BUF, _TMP_BUF.length);
       if (n > 0) {
         plaintext = Buffer.allocUnsafe(n);
         _TMP_BUF.copy(plaintext, 0, 0, n);
+      } else {
+        this.check(n);
       }
     }
 

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import socket
+import ctypes
 import logging
+import socket
+import time
 from typing import TYPE_CHECKING
 
+from . import _openssl
 from ._protocol import NeonPacket, HEADER_SIZE
 
 if TYPE_CHECKING:
@@ -15,6 +18,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # DTLS 1.2 content-type bytes (0x14–0x17) and DTLS 1.3 unified header (0x20–0x3F)
+_MAX_DATAGRAM_BYTES = 65535
+"""Largest UDP payload; datagrams are read with one byte of headroom to detect truncation."""
+
+_RECEIVE_BUFFER_BYTES = 4 * 1024 * 1024
+"""Kernel receive buffer requested for every socket (SO_RCVBUF)."""
+
 _DTLS_12_RANGE = range(0x14, 0x18)
 _DTLS_13_RANGE = range(0x20, 0x40)
 
@@ -24,67 +33,55 @@ def _is_dtls_record(first_byte: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Optional pyopenssl imports — only resolved when DTLS is first used
-# ---------------------------------------------------------------------------
-
-def _get_openssl():
-    """Return (ffi, lib) from pyopenssl, raising RuntimeError if unavailable."""
-    try:
-        from OpenSSL._util import ffi as _ffi, lib as _lib
-        return _ffi, _lib
-    except ImportError as exc:
-        raise RuntimeError(
-            "DTLS requires pyopenssl: pip install qti-neon[dtls]"
-        ) from exc
-
-
-# ---------------------------------------------------------------------------
 # _DtlsSession — one DTLS peer session driven via OpenSSL memory BIOs
 # ---------------------------------------------------------------------------
+
+_DTLS_BUFFER_BYTES = 65536
+
 
 class _DtlsSession:
     """Per-peer DTLS session backed by OpenSSL memory BIOs.
 
-    Mirrors the architecture of Java's ``DtlsSession``: drives the SSL state
-    machine by feeding raw bytes in through the read BIO and draining encrypted
-    output from the write BIO, so no real socket is attached to the SSL object.
+    Drives the SSL state machine by feeding raw bytes in through the read BIO and draining
+    encrypted output from the write BIO, so no real socket is attached to the SSL object.
     """
 
-    __slots__ = ("_ffi", "_lib", "_ssl", "_ready")
+    __slots__ = ("_ssl", "_lib", "_ready", "_failed", "_buf", "last_active")
 
-    def __init__(self, ctx, server_side: bool) -> None:
-        ffi, lib = _get_openssl()
-        self._ffi = ffi
+    def __init__(self, ctx: int, server_side: bool, server_name: str | None = None) -> None:
+        lib = _openssl.bindings()
         self._lib = lib
-
+        self._ready = False
+        self._failed = False
+        self.last_active = time.monotonic()
+        """Monotonic time of the last datagram received for this session."""
+        self._buf = ctypes.create_string_buffer(_DTLS_BUFFER_BYTES)
         ssl = lib.SSL_new(ctx)
-        if ssl == ffi.NULL:
+        if not ssl:
             raise RuntimeError("SSL_new failed")
         self._ssl = ssl
-
-        bio_in = lib.BIO_new(lib.BIO_s_mem())
-        bio_out = lib.BIO_new(lib.BIO_s_mem())
-        if bio_in == ffi.NULL or bio_out == ffi.NULL:
-            lib.SSL_free(ssl)
+        mem = lib.BIO_s_mem()
+        rbio, wbio = lib.BIO_new(mem), lib.BIO_new(mem)
+        if not rbio or not wbio:
+            self.close()
             raise RuntimeError("BIO_new failed")
-
-        # SSL takes ownership of both BIOs after SSL_set_bio
-        lib.SSL_set_bio(ssl, bio_in, bio_out)
-
+        lib.SSL_set_bio(ssl, rbio, wbio)
         if server_side:
             lib.SSL_set_accept_state(ssl)
         else:
+            if server_name and lib.SSL_set1_host(ssl, server_name.encode("utf-8")) != 1:
+                self.close()
+                raise RuntimeError(f"Cannot set the expected DTLS peer name {server_name!r}")
             lib.SSL_set_connect_state(ssl)
 
-        self._ready = False
+    def close(self) -> None:
+        if self._ssl:
+            self._lib.SSL_free(self._ssl)
+            self._ssl = None
 
     def __del__(self) -> None:
         try:
-            lib = self._lib
-            ffi = self._ffi
-            if self._ssl != ffi.NULL:
-                lib.SSL_free(self._ssl)
-                self._ssl = ffi.NULL
+            self.close()
         except Exception:
             pass
 
@@ -93,39 +90,44 @@ class _DtlsSession:
         """``True`` once the DTLS handshake has completed."""
         return self._ready
 
-    def initiate(self) -> bytes:
-        """Kick off the DTLS handshake (call once for the client side).
+    @property
+    def failed(self) -> bool:
+        """``True`` once the session has hit a fatal error (a failed handshake, a fatal alert or
+        the peer closing it). A failed session is discarded."""
+        return self._failed
 
-        Returns the initial ClientHello bytes to send to the peer.
-        """
+    def _check(self, rc: int) -> None:
+        if rc <= 0 and self._lib.SSL_get_error(self._ssl, rc) not in (
+                _openssl.SSL_ERROR_WANT_READ, _openssl.SSL_ERROR_WANT_WRITE):
+            self._failed = True
+
+    def initiate(self) -> bytes:
+        """Start the handshake (client side). Returns the ClientHello bytes to send."""
         self._lib.SSL_do_handshake(self._ssl)
         return self._drain_outbound()
 
     def receive(self, data: bytes) -> tuple[bytes | None, bytes]:
         """Feed inbound DTLS bytes from the network.
 
-        Returns ``(plaintext_or_None, outbound_bytes_to_send)``.  The caller
-        must send *outbound_bytes_to_send* to the peer if non-empty.
+        Returns ``(plaintext_or_None, outbound_bytes_to_send)``. The caller must send
+        *outbound_bytes_to_send* to the peer if it is not empty.
         """
-        ffi, lib = self._ffi, self._lib
-
-        # Feed data into the inbound read-BIO
-        bio_in = lib.SSL_get_rbio(self._ssl)
-        lib.BIO_write(bio_in, data, len(data))
-
+        lib = self._lib
+        self.last_active = time.monotonic()
+        lib.BIO_write(lib.SSL_get_rbio(self._ssl), data, len(data))
         plaintext: bytes | None = None
-
         if not self._ready:
-            lib.SSL_do_handshake(self._ssl)
+            rc = lib.SSL_do_handshake(self._ssl)
             if lib.SSL_is_init_finished(self._ssl):
                 self._ready = True
-
-        if self._ready:
-            buf = ffi.new("unsigned char[]", 65536)
-            n = lib.SSL_read(self._ssl, buf, 65536)
+            else:
+                self._check(rc)
+        if self._ready and not self._failed:
+            n = lib.SSL_read(self._ssl, self._buf, _DTLS_BUFFER_BYTES)
             if n > 0:
-                plaintext = bytes(ffi.buffer(buf, n))
-
+                plaintext = self._buf.raw[:n]
+            else:
+                self._check(n)
         return plaintext, self._drain_outbound()
 
     def wrap(self, plaintext: bytes) -> bytes:
@@ -134,11 +136,9 @@ class _DtlsSession:
         return self._drain_outbound()
 
     def _drain_outbound(self) -> bytes:
-        ffi, lib = self._ffi, self._lib
-        bio_out = lib.SSL_get_wbio(self._ssl)
-        buf = ffi.new("unsigned char[]", 65536)
-        n = lib.BIO_read(bio_out, buf, 65536)
-        return bytes(ffi.buffer(buf, n)) if n > 0 else b""
+        lib = self._lib
+        n = lib.BIO_read(lib.SSL_get_wbio(self._ssl), self._buf, _DTLS_BUFFER_BYTES)
+        return self._buf.raw[:n] if n > 0 else b""
 
 
 # ---------------------------------------------------------------------------
@@ -146,29 +146,78 @@ class _DtlsSession:
 # ---------------------------------------------------------------------------
 
 class _DtlsCtx:
-    __slots__ = ("_ffi", "_lib", "_ctx")
+    """An ``SSL_CTX`` configured from a `DtlsConfig`."""
 
-    def __init__(self, dtls_cfg: "DtlsConfig") -> None:
-        ffi, lib = _get_openssl()
-        self._ffi = ffi
+    __slots__ = ("_lib", "_ctx")
+
+    def __init__(self, cfg: "DtlsConfig") -> None:
+        lib = _openssl.bindings()
         self._lib = lib
-        self._ctx = dtls_cfg._build_ctx()
+        ctx = lib.SSL_CTX_new(lib.DTLS_server_method() if cfg.server_side else lib.DTLS_client_method())
+        if not ctx:
+            raise RuntimeError("SSL_CTX_new failed")
+        self._ctx = ctx
+        lib.SSL_CTX_set_read_ahead(ctx, 1)
+        pem = _openssl.SSL_FILETYPE_PEM
+        if cfg.server_side:
+            if cfg.certfile and lib.SSL_CTX_use_certificate_file(ctx, cfg.certfile.encode(), pem) != 1:
+                self.close()
+                raise RuntimeError(f"Failed to load certificate: {cfg.certfile}")
+            if cfg.keyfile and lib.SSL_CTX_use_PrivateKey_file(ctx, cfg.keyfile.encode(), pem) != 1:
+                self.close()
+                raise RuntimeError(f"Failed to load private key: {cfg.keyfile}")
+        elif cfg.insecure:
+            lib.SSL_CTX_set_verify(ctx, _openssl.SSL_VERIFY_NONE, None)
+        elif cfg.cafile:
+            if lib.SSL_CTX_load_verify_locations(ctx, cfg.cafile.encode(), None) != 1:
+                self.close()
+                raise RuntimeError(f"Failed to load CA file: {cfg.cafile}")
+            lib.SSL_CTX_set_verify(ctx, _openssl.SSL_VERIFY_PEER, None)
+
+    def close(self) -> None:
+        if self._ctx:
+            self._lib.SSL_CTX_free(self._ctx)
+            self._ctx = None
 
     def __del__(self) -> None:
         try:
-            if self._ctx != self._ffi.NULL:
-                self._lib.SSL_CTX_free(self._ctx)
-                self._ctx = self._ffi.NULL
+            self.close()
         except Exception:
             pass
 
-    def new_session(self, server_side: bool) -> _DtlsSession:
-        return _DtlsSession(self._ctx, server_side)
+    def new_session(self, server_side: bool, server_name: str | None = None) -> _DtlsSession:
+        return _DtlsSession(self._ctx, server_side, server_name)
 
 
 # ---------------------------------------------------------------------------
 # _NeonSocket
 # ---------------------------------------------------------------------------
+
+def parse_address(address: str) -> tuple[str, int]:
+    """Parse ``"host:port"`` and resolve the host to an IPv4 address.
+
+    Raises:
+        ValueError: if there is no port or the port is not 1-65535.
+        OSError: if the host name cannot be resolved.
+    """
+    if not isinstance(address, str):
+        raise ValueError(f"Address must be host:port, got {address!r}")
+    colon = address.rfind(":")
+    if colon <= 0 or colon == len(address) - 1:
+        raise ValueError(f"Address must be host:port, got {address!r}")
+    try:
+        port = int(address[colon + 1 :])
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in {address!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Port must be 1-65535, got {port}")
+    return socket.gethostbyname(address[:colon]), port
+
+
+def address_host(address: str) -> str:
+    """Return the host part of ``"host:port"``."""
+    return address[: address.rfind(":")]
+
 
 class _NeonSocket:
     """Non-blocking UDP socket with optional per-peer DTLS encryption.
@@ -190,7 +239,10 @@ class _NeonSocket:
 
         raw = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
-            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, cfg.buffer_size)
+            try:
+                raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _RECEIVE_BUFFER_BYTES)
+            except OSError:
+                pass
             if bind_address:
                 raw.bind(bind_address)
             raw.setblocking(False)
@@ -202,6 +254,8 @@ class _NeonSocket:
         self._dtls_ctx: _DtlsCtx | None = None
         self._dtls_sessions: dict[tuple[str, int], _DtlsSession] = {}
         self._is_dtls_server: bool = False
+        self._dtls_required: bool = False
+        self._expected_peer: tuple[str, int] | None = None
         self._closed: bool = False
 
     # ------------------------------------------------------------------ #
@@ -216,28 +270,39 @@ class _NeonSocket:
         record arrives from an unknown address.
 
         Raises:
-            RuntimeError: if pyopenssl is not installed or DTLS unavailable.
+            RuntimeError: if OpenSSL 3 cannot be loaded or the certificate or key is invalid.
         """
         self._dtls_ctx = _DtlsCtx(dtls_cfg)
         self._is_dtls_server = True
+        self._dtls_required = True
+
+    def set_expected_peer(self, peer: tuple[str, int] | None) -> None:
+        """Discard every datagram that does not come from *peer* (``None`` accepts any source).
+
+        Hosts and clients set this to the relay address.
+        """
+        self._expected_peer = peer
 
     def perform_client_handshake(
         self,
         dtls_cfg: "DtlsConfig",
         peer: tuple[str, int],
         timeout_ms: int,
+        server_name: str | None = None,
     ) -> None:
         """Perform a DTLS client-side handshake with *peer*.
 
-        Blocks until the handshake completes or *timeout_ms* elapses.
+        Blocks until the handshake completes or *timeout_ms* elapses. Unless *dtls_cfg* trusts
+        every certificate, the peer's certificate must match *server_name*, the relay host as
+        given in the relay address.
 
         Raises:
-            RuntimeError: if pyopenssl is not installed.
+            RuntimeError: if OpenSSL 3 cannot be loaded or the CA file is invalid.
             OSError: if the handshake fails or times out.
         """
-        import time
         self._dtls_ctx = _DtlsCtx(dtls_cfg)
-        session = self._dtls_ctx.new_session(server_side=False)
+        self._dtls_required = True
+        session = self._dtls_ctx.new_session(server_side=False, server_name=server_name)
         self._dtls_sessions[peer] = session
 
         # Send initial ClientHello
@@ -252,11 +317,14 @@ class _NeonSocket:
                 if time.monotonic() >= deadline:
                     raise OSError("DTLS handshake timed out")
                 try:
-                    data, addr = self._raw.recvfrom(self._buffer_size)
-                    if addr == peer:
+                    data, addr = self._raw.recvfrom(_MAX_DATAGRAM_BYTES + 1)
+                    if addr == peer and data and _is_dtls_record(data[0]):
                         _, outbound = session.receive(data)
                         if outbound:
                             self._raw.sendto(outbound, peer)
+                        if session.failed:
+                            self._dtls_sessions.pop(peer, None)
+                            raise OSError("DTLS handshake failed")
                 except socket.timeout:
                     pass
         finally:
@@ -265,6 +333,19 @@ class _NeonSocket:
     def remove_dtls_session(self, address: tuple[str, int]) -> None:
         """Discard the DTLS session for *address* when a peer disconnects."""
         self._dtls_sessions.pop(address, None)
+
+    def expire_dtls_sessions(self, idle_ms: int) -> int:
+        """Discard DTLS sessions, handshaking or established, that have received nothing for
+        *idle_ms* milliseconds. The relay calls this on every cleanup pass.
+
+        Returns:
+            The number of sessions discarded.
+        """
+        cutoff = time.monotonic() - idle_ms / 1000.0
+        stale = [a for a, s in self._dtls_sessions.items() if s.last_active < cutoff]
+        for address in stale:
+            self._dtls_sessions.pop(address, None)
+        return len(stale)
 
     # ------------------------------------------------------------------ #
     # I/O                                                                  #
@@ -285,30 +366,36 @@ class _NeonSocket:
         self.send(packet.to_bytes(), address)
 
     def receive(self) -> tuple[bytes, tuple[str, int]] | None:
-        """Return the next available ``(data, address)`` pair, or ``None``.
+        """Return the next accepted ``(data, address)`` pair, or ``None`` if none is waiting.
 
-        Non-blocking — returns ``None`` immediately when no datagram is
-        pending. Handles DTLS transparently: handshake messages drive the
-        per-peer session; application data is returned as plaintext.
+        Datagrams are discarded when they are empty or shorter than a header,
+        longer than ``buffer_size`` while ``enforce_buffer_size`` is set, from
+        a source other than the expected peer, or plaintext while DTLS is in
+        use. DTLS handshake records drive the per-peer session and application
+        records are returned decrypted.
         """
-        try:
-            data, addr = self._raw.recvfrom(self._buffer_size)
-        except (BlockingIOError, socket.timeout, OSError):
-            return None
-
-        if not data:
-            return None
-
-        if self._enforce and len(data) == self._buffer_size:
-            return None
-
-        # Route DTLS records through session management
-        if _is_dtls_record(data[0]):
-            return self._handle_dtls(data, addr)
-
-        if len(data) < HEADER_SIZE:
-            return None
-        return bytes(data), addr
+        while True:
+            try:
+                data, addr = self._raw.recvfrom(_MAX_DATAGRAM_BYTES + 1)
+            except (BlockingIOError, socket.timeout, OSError):
+                return None
+            addr = (addr[0], addr[1])
+            if not data or len(data) > _MAX_DATAGRAM_BYTES:
+                continue
+            if self._enforce and len(data) > self._buffer_size:
+                continue
+            if self._expected_peer is not None and addr != self._expected_peer:
+                continue
+            if _is_dtls_record(data[0]):
+                result = self._handle_dtls(data, addr)
+                if result is not None:
+                    return result
+                continue
+            if self._dtls_required:
+                continue
+            if len(data) < HEADER_SIZE:
+                continue
+            return bytes(data), addr
 
     def _handle_dtls(
         self, data: bytes, addr: tuple[str, int]
@@ -338,21 +425,28 @@ class _NeonSocket:
                 self._raw.sendto(outbound, addr)
             except OSError:
                 pass
+        if session.failed:
+            self._dtls_sessions.pop(addr, None)
+            return None
 
         if plaintext is None or len(plaintext) < HEADER_SIZE:
             return None
         return plaintext, addr
 
     def receive_packet(self) -> tuple[NeonPacket, tuple[str, int]] | None:
-        """Return the next parsed ``(NeonPacket, address)`` pair, or ``None``."""
-        result = self.receive()
-        if result is None:
-            return None
-        data, addr = result
-        try:
-            return NeonPacket.from_bytes(data), addr
-        except (ValueError, Exception):
-            return None
+        """Return the next valid ``(NeonPacket, address)`` pair, or ``None``.
+
+        Malformed packets are discarded.
+        """
+        while True:
+            result = self.receive()
+            if result is None:
+                return None
+            data, addr = result
+            try:
+                return NeonPacket.from_bytes(data), addr
+            except ValueError as exc:
+                logger.debug("Discarded malformed packet from %s: %s", addr, exc)
 
     def set_blocking(self, blocking: bool, timeout_s: float = 0.0) -> None:
         """Switch between non-blocking and blocking-with-timeout mode."""

@@ -1,4 +1,4 @@
-module github.com/Quiet-Terminal-Interactive/QTINeon/go
+module github.com/Quiet-Terminal-Interactive/QTINeon/go/v2
 
 go 1.22
 

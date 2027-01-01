@@ -1,119 +1,112 @@
 import { Address, addressKey } from "./_socket";
 
-interface Session {
-  peers: Map<number, Address>;
-  lastActivity: number;
+/** One member of a session: its host (client ID 1) or a client. */
+export class Peer {
+  constructor(
+    readonly sessionId: number,
+    readonly clientId: number,
+    readonly address: Address,
+    public lastSeenMs: number
+  ) { }
+
+  get isHost(): boolean {
+    return this.clientId === 1;
+  }
 }
 
+/**
+ * Relay-side session membership: sessions keyed by ID, each mapping client IDs to peers, plus an
+ * address index. An address belongs to at most one peer and a client ID to at most one address.
+ */
 export class SessionManager {
-  private sessions = new Map<number, Session>();
-  private peerToSession = new Map<string, number>();
-  private peerToClientId = new Map<string, number>();
+  private readonly sessions = new Map<number, Map<number, Peer>>();
+  private readonly byAddress = new Map<string, Peer>();
 
-  registerHost(sessionId: number, addr: Address): void {
-    const session: Session = { peers: new Map([[1, addr]]), lastActivity: Date.now() };
-    this.sessions.set(sessionId, session);
-    const key = addressKey(addr);
-    this.peerToSession.set(key, sessionId);
-    this.peerToClientId.set(key, 1);
+  hasSession(sessionId: number): boolean {
+    return this.sessions.has(sessionId);
   }
 
-  registerPeer(sessionId: number, clientId: number, addr: Address): void {
-    const session = this.sessions.get(sessionId);
-    if (!session) return;
-    const key = addressKey(addr);
-    session.peers.set(clientId, addr);
-    this.peerToSession.set(key, sessionId);
-    this.peerToClientId.set(key, clientId);
-    session.lastActivity = Date.now();
+  host(sessionId: number): Peer | undefined {
+    return this.sessions.get(sessionId)?.get(1);
   }
 
-  removePeer(addr: Address): void {
-    const key = addressKey(addr);
-    const sessionId = this.peerToSession.get(key);
-    if (sessionId === undefined) return;
-    const clientId = this.peerToClientId.get(key);
-    if (clientId === undefined) return;
-    this.peerToSession.delete(key);
-    this.peerToClientId.delete(key);
-    const session = this.sessions.get(sessionId);
-    if (!session) return;
-    session.peers.delete(clientId);
-    if (clientId === 1) {
-      for (const peerAddr of session.peers.values()) {
-        const k = addressKey(peerAddr);
-        this.peerToSession.delete(k);
-        this.peerToClientId.delete(k);
+  member(sessionId: number, clientId: number): Peer | undefined {
+    return this.sessions.get(sessionId)?.get(clientId);
+  }
+
+  peerAt(address: Address): Peer | undefined {
+    return this.byAddress.get(addressKey(address));
+  }
+
+  /** Members of the session ordered by client ID (host first). */
+  members(sessionId: number): Peer[] {
+    const members = this.sessions.get(sessionId);
+    if (!members) return [];
+    return [...members.values()].sort((a, b) => a.clientId - b.clientId);
+  }
+
+  clientCount(sessionId: number): number {
+    const members = this.sessions.get(sessionId);
+    if (!members) return 0;
+    return members.size - (members.has(1) ? 1 : 0);
+  }
+
+  totalClients(): number {
+    let total = 0;
+    for (const sid of this.sessions.keys()) total += this.clientCount(sid);
+    return total;
+  }
+
+  registerHost(sessionId: number, address: Address, nowMs: number): void {
+    const host = new Peer(sessionId, 1, address, nowMs);
+    this.sessions.set(sessionId, new Map([[1, host]]));
+    this.byAddress.set(addressKey(address), host);
+  }
+
+  /** Binds `clientId` to `address`, replacing any earlier binding of either. */
+  bind(sessionId: number, clientId: number, address: Address, nowMs: number): void {
+    const members = this.sessions.get(sessionId);
+    if (!members) return;
+    const atAddress = this.byAddress.get(addressKey(address));
+    if (atAddress) this.remove(atAddress);
+    const previous = members.get(clientId);
+    if (previous) this.remove(previous);
+    const peer = new Peer(sessionId, clientId, address, nowMs);
+    members.set(clientId, peer);
+    this.byAddress.set(addressKey(address), peer);
+  }
+
+  remove(peer: Peer): void {
+    const members = this.sessions.get(peer.sessionId);
+    if (members?.get(peer.clientId) === peer) members.delete(peer.clientId);
+    const key = addressKey(peer.address);
+    if (this.byAddress.get(key) === peer) this.byAddress.delete(key);
+  }
+
+  removeSession(sessionId: number): Peer[] {
+    const members = this.members(sessionId);
+    this.sessions.delete(sessionId);
+    for (const p of members) {
+      const key = addressKey(p.address);
+      if (this.byAddress.get(key) === p) this.byAddress.delete(key);
+    }
+    return members;
+  }
+
+  touch(address: Address, nowMs: number): void {
+    const peer = this.byAddress.get(addressKey(address));
+    if (peer) peer.lastSeenMs = nowMs;
+  }
+
+  /** Peers silent for longer than `thresholdMs`: hosts first, then clients. */
+  stalePeers(nowMs: number, thresholdMs: number): Peer[] {
+    const hosts: Peer[] = [];
+    const clients: Peer[] = [];
+    for (const sid of [...this.sessions.keys()]) {
+      for (const p of this.members(sid)) {
+        if (nowMs - p.lastSeenMs > thresholdMs) (p.isHost ? hosts : clients).push(p);
       }
-      this.sessions.delete(sessionId);
     }
-  }
-
-  getHost(sessionId: number): Address | undefined {
-    return this.sessions.get(sessionId)?.peers.get(1);
-  }
-
-  getPeerAddress(sessionId: number, clientId: number): Address | undefined {
-    return this.sessions.get(sessionId)?.peers.get(clientId);
-  }
-
-  getAllPeersExcept(sessionId: number, exclude: Address): Address[] {
-    const session = this.sessions.get(sessionId);
-    if (!session) return [];
-    const excKey = addressKey(exclude);
-    const result: Address[] = [];
-    for (const addr of session.peers.values()) {
-      if (addressKey(addr) !== excKey) result.push(addr);
-    }
-    return result;
-  }
-
-  getSessionForPeer(addr: Address): number | undefined {
-    return this.peerToSession.get(addressKey(addr));
-  }
-
-  getClientCount(sessionId: number): number {
-    const session = this.sessions.get(sessionId);
-    if (!session) return 0;
-    return Math.max(0, session.peers.size - 1);
-  }
-
-  updateLastSeen(addr: Address): void {
-    const sessionId = this.peerToSession.get(addressKey(addr));
-    if (sessionId === undefined) return;
-    const session = this.sessions.get(sessionId);
-    if (session) session.lastActivity = Date.now();
-  }
-
-  updatePeerAddress(sessionId: number, clientId: number, newAddr: Address): void {
-    const session = this.sessions.get(sessionId);
-    if (!session) return;
-    const oldAddr = session.peers.get(clientId);
-    if (oldAddr !== undefined) {
-      const oldKey = addressKey(oldAddr);
-      this.peerToSession.delete(oldKey);
-      this.peerToClientId.delete(oldKey);
-    }
-    const newKey = addressKey(newAddr);
-    session.peers.set(clientId, newAddr);
-    this.peerToSession.set(newKey, sessionId);
-    this.peerToClientId.set(newKey, clientId);
-  }
-
-  removeStale(thresholdMs: number): void {
-    const now = Date.now();
-    const stale: number[] = [];
-    for (const [sessionId, session] of this.sessions) {
-      if (now - session.lastActivity > thresholdMs) stale.push(sessionId);
-    }
-    for (const sessionId of stale) {
-      const session = this.sessions.get(sessionId)!;
-      for (const addr of session.peers.values()) {
-        const k = addressKey(addr);
-        this.peerToSession.delete(k);
-        this.peerToClientId.delete(k);
-      }
-      this.sessions.delete(sessionId);
-    }
+    return [...hosts, ...clients];
   }
 }

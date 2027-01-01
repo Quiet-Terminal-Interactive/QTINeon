@@ -226,3 +226,14 @@ class TestHostGamePacketRegistry:
         assert PacketType.from_byte(pkt.header.packet_type) is PacketType.PACKET_TYPE_REGISTRY
         assert len(pkt.payload.entries) == 1
         assert pkt.payload.entries[0].name == "POSITION"
+
+
+@pytest.mark.parametrize("sid", [0, -1, 0x80000000])
+def test_session_id_out_of_range_rejected(sid):
+    with pytest.raises(ValueError):
+        NeonHost(sid, "127.0.0.1:7777")
+
+
+def test_session_id_wrong_type_rejected():
+    with pytest.raises(TypeError):
+        NeonHost(True, "127.0.0.1:7777")

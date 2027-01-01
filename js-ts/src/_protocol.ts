@@ -2,13 +2,57 @@ export const MAGIC = 0x4e45;
 export const VERSION = 0x01;
 export const HEADER_SIZE = 8;
 
-const MAX_NAME_LENGTH = 64;
-const MAX_DESCRIPTION_LENGTH = 256;
-const MAX_PACKET_COUNT = 100;
+/** Maximum UTF-8 byte length of a player name or packet type name. */
+export const MAX_NAME_LENGTH = 64;
+/** Maximum UTF-8 byte length of a CONNECT_DENY reason. */
+export const MAX_REASON_LENGTH = 256;
+/** Maximum UTF-8 byte length of a packet type description. */
+export const MAX_DESCRIPTION_LENGTH = 255;
+/** Maximum entries in a PACKET_TYPE_REGISTRY, and sequences in an ACK. */
+export const MAX_ENTRY_COUNT = 100;
 
-export function signed16(n: number): number {
-  n = n & 0xffff;
-  return n >= 0x8000 ? n - 0x10000 : n;
+const LONE_SURROGATE = /\p{Surrogate}/u;
+
+/** Returns `true` if `s` is well-formed Unicode text (no lone surrogate), so it encodes as UTF-8. */
+export function isWellFormed(s: string): boolean {
+  return !LONE_SURROGATE.test(s);
+}
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/**
+ * Returns `true` if `name` is acceptable as a player name: 1–64 UTF-8 bytes, no control
+ * characters (below U+0020, or U+007F) and no leading or trailing space.
+ */
+export function isValidName(name: string): boolean {
+  if (typeof name !== "string" || name.length === 0 || LONE_SURROGATE.test(name)) return false;
+  if (Buffer.byteLength(name, "utf8") > MAX_NAME_LENGTH) return false;
+  for (let i = 0; i < name.length; i++) {
+    const c = name.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f) return false;
+  }
+  return name[0] !== " " && name[name.length - 1] !== " ";
+}
+
+function encodeString(s: string, min: number, max: number, what: string): Buffer {
+  if (typeof s !== "string") throw new Error(`${what} must be a string`);
+  if (LONE_SURROGATE.test(s)) throw new Error(`${what} is not valid Unicode`);
+  const bytes = Buffer.from(s, "utf8");
+  if (bytes.length < min || bytes.length > max) {
+    throw new Error(`${what} must be ${min}-${max} UTF-8 bytes, got ${bytes.length}`);
+  }
+  return bytes;
+}
+
+function decodeString(data: Buffer, what: string): string {
+  try {
+    return STRICT_UTF8.decode(data);
+  } catch {
+    throw new Error(`${what} is not valid UTF-8`);
+  }
+}
+
+function requireCount(count: number, what: string): void {
+  if (count > MAX_ENTRY_COUNT) throw new Error(`Too many ${what}: ${count}`);
 }
 
 export enum PacketType {
@@ -78,9 +122,11 @@ export function parseHeader(data: Buffer): PacketHeader {
   if (data.length < HEADER_SIZE) throw new Error(`Buffer too short for header: ${data.length}`);
   const magic = data.readUInt16LE(0);
   if (magic !== MAGIC) throw new Error(`Invalid magic: 0x${magic.toString(16).padStart(4, "0")}`);
+  const version = data.readUInt8(2);
+  if (version !== VERSION) throw new Error(`Unsupported protocol version: ${version}`);
   return {
     magic,
-    version: data.readUInt8(2),
+    version,
     packetType: data.readUInt8(3),
     sequence: data.readUInt16LE(4),
     clientId: data.readUInt8(6),
@@ -168,7 +214,7 @@ export type AnyPayload =
   | GamePacketPayload;
 
 export function serializeConnectRequest(p: ConnectRequestPayload): Buffer {
-  const nameBytes = Buffer.from(p.name, "utf8");
+  const nameBytes = encodeString(p.name, 1, MAX_NAME_LENGTH, "Name");
   const buf = Buffer.allocUnsafe(1 + 2 + nameBytes.length + 4 + 4);
   let off = 0;
   buf.writeUInt8(p.clientVersion, off++);
@@ -191,7 +237,7 @@ export function serializeConnectAccept(p: ConnectAcceptPayload): Buffer {
 }
 
 export function serializeConnectDeny(p: ConnectDenyPayload): Buffer {
-  const reasonBytes = Buffer.from(p.reason, "utf8");
+  const reasonBytes = encodeString(p.reason, 1, MAX_REASON_LENGTH, "Reason");
   const buf = Buffer.allocUnsafe(2 + reasonBytes.length);
   buf.writeUInt16LE(reasonBytes.length, 0);
   reasonBytes.copy(buf, 2);
@@ -207,8 +253,8 @@ export function serializeSessionConfig(p: SessionConfigPayload): Buffer {
 }
 
 export function serializePacketTypeEntry(e: PacketTypeEntryPayload): Buffer {
-  const nameBytes = Buffer.from(e.name, "utf8");
-  const descBytes = Buffer.from(e.description, "utf8");
+  const nameBytes = encodeString(e.name, 0, MAX_NAME_LENGTH, "Packet type name");
+  const descBytes = encodeString(e.description, 0, MAX_DESCRIPTION_LENGTH, "Packet type description");
   const buf = Buffer.allocUnsafe(1 + 1 + nameBytes.length + 1 + descBytes.length);
   let off = 0;
   buf.writeUInt8(e.packetId, off++);
@@ -221,6 +267,7 @@ export function serializePacketTypeEntry(e: PacketTypeEntryPayload): Buffer {
 }
 
 export function serializePacketTypeRegistry(p: PacketTypeRegistryPayload): Buffer {
+  requireCount(p.entries.length, "packet type entries");
   const entryBufs = p.entries.map(serializePacketTypeEntry);
   const header = Buffer.allocUnsafe(2);
   header.writeUInt16LE(p.entries.length, 0);
@@ -247,10 +294,11 @@ export function serializePong(p: PongPayload): Buffer {
 }
 
 export function serializeAck(p: AckPayload): Buffer {
+  requireCount(p.sequences.length, "ack sequences");
   const buf = Buffer.allocUnsafe(2 + p.sequences.length * 2);
   buf.writeUInt16LE(p.sequences.length, 0);
   for (let i = 0; i < p.sequences.length; i++) {
-    buf.writeUInt16LE(p.sequences[i], 2 + i * 2);
+    buf.writeUInt16LE(p.sequences[i] & 0xffff, 2 + i * 2);
   }
   return buf;
 }
@@ -269,7 +317,7 @@ export function parseConnectRequest(data: Buffer): ConnectRequestPayload {
   const nameLen = data.readUInt16LE(1);
   if (nameLen < 1 || nameLen > MAX_NAME_LENGTH) throw new Error(`Invalid name length: ${nameLen}`);
   if (data.length < 3 + nameLen + 8) throw new Error("ConnectRequest truncated");
-  const name = data.subarray(3, 3 + nameLen).toString("utf8");
+  const name = decodeString(data.subarray(3, 3 + nameLen), "Name");
   const sessionId = data.readInt32LE(3 + nameLen);
   const gameId = data.readInt32LE(3 + nameLen + 4);
   return { clientVersion, name, sessionId, gameId };
@@ -287,9 +335,9 @@ export function parseConnectAccept(data: Buffer): ConnectAcceptPayload {
 export function parseConnectDeny(data: Buffer): ConnectDenyPayload {
   if (data.length < 2) throw new Error("ConnectDeny too short");
   const reasonLen = data.readUInt16LE(0);
-  if (reasonLen < 1 || reasonLen > MAX_DESCRIPTION_LENGTH) throw new Error(`Invalid reason length: ${reasonLen}`);
+  if (reasonLen < 1 || reasonLen > MAX_REASON_LENGTH) throw new Error(`Invalid reason length: ${reasonLen}`);
   if (data.length < 2 + reasonLen) throw new Error("ConnectDeny truncated");
-  return { reason: data.subarray(2, 2 + reasonLen).toString("utf8") };
+  return { reason: decodeString(data.subarray(2, 2 + reasonLen), "Reason") };
 }
 
 export function parseSessionConfig(data: Buffer): SessionConfigPayload {
@@ -308,19 +356,19 @@ function parsePacketTypeEntry(data: Buffer, offset: number): [PacketTypeEntryPay
   if (nameLen > MAX_NAME_LENGTH) throw new Error(`PacketTypeEntry name too long: ${nameLen}`);
   offset += 2;
   if (data.length - offset < nameLen) throw new Error("PacketTypeEntry name truncated");
-  const name = data.subarray(offset, offset + nameLen).toString("utf8");
+  const name = decodeString(data.subarray(offset, offset + nameLen), "Packet type name");
   offset += nameLen;
   if (data.length - offset < 1) throw new Error("PacketTypeEntry truncated at descLen");
   const descLen = data.readUInt8(offset++);
   if (data.length - offset < descLen) throw new Error("PacketTypeEntry description truncated");
-  const description = data.subarray(offset, offset + descLen).toString("utf8");
+  const description = decodeString(data.subarray(offset, offset + descLen), "Packet type description");
   return [{ packetId, name, description }, offset + descLen];
 }
 
 export function parsePacketTypeRegistry(data: Buffer): PacketTypeRegistryPayload {
   if (data.length < 2) throw new Error("PacketTypeRegistry too short");
   const count = data.readUInt16LE(0);
-  if (count > MAX_PACKET_COUNT) throw new Error(`Too many packet type entries: ${count}`);
+  requireCount(count, "packet type entries");
   const entries: PacketTypeEntryPayload[] = [];
   let offset = 2;
   for (let i = 0; i < count; i++) {
@@ -352,7 +400,7 @@ export function parsePong(data: Buffer): PongPayload {
 export function parseAck(data: Buffer): AckPayload {
   if (data.length < 2) throw new Error("Ack too short");
   const count = data.readUInt16LE(0);
-  if (count > MAX_PACKET_COUNT) throw new Error(`Too many ack sequences: ${count}`);
+  requireCount(count, "ack sequences");
   if (data.length < 2 + count * 2) throw new Error("Ack truncated");
   const sequences: number[] = [];
   for (let i = 0; i < count; i++) {

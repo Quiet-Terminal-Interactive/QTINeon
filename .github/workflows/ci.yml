@@ -4,10 +4,12 @@ on:
   push:
   pull_request:
 
+env:
+  GODOT_VERSION: '4.3'
+
 jobs:
   test-java:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
 
@@ -24,14 +26,16 @@ jobs:
 
   test-python:
     runs-on: ubuntu-latest
-
+    strategy:
+      matrix:
+        python-version: ['3.11', '3.13']
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
         working-directory: python
@@ -43,33 +47,42 @@ jobs:
 
   test-ts:
     runs-on: ubuntu-latest
-
+    strategy:
+      matrix:
+        node-version: ['20', '22']
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: ${{ matrix.node-version }}
 
       - name: Install dependencies
         working-directory: js-ts
         run: npm ci
 
+      - name: Type-check
+        working-directory: js-ts
+        run: npx tsc --noEmit -p .
+
       - name: Test
         working-directory: js-ts
         run: npm test
 
+      - name: Build
+        working-directory: js-ts
+        run: npm run build
+
   test-go:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.22'
+          go-version-file: go/go.mod
 
       - name: Build
         working-directory: go
@@ -79,22 +92,71 @@ jobs:
         working-directory: go
         run: go vet ./...
 
-      - name: Test
+      - name: Test (race detector)
         working-directory: go
-        run: go test ./...
+        run: go test -race ./...
 
   test-godot:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Godot 4.2.2 headless
+      - name: Install Godot (headless)
         run: |
-          wget -q https://github.com/godotengine/godot/releases/download/4.2.2-stable/Godot_v4.2.2-stable_linux.x86_64.zip
-          unzip -q Godot_v4.2.2-stable_linux.x86_64.zip
-          sudo mv Godot_v4.2.2-stable_linux.x86_64 /usr/local/bin/godot
-          sudo chmod +x /usr/local/bin/godot
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
 
-      - name: Check GDScript syntax
-        run: godot --headless --editor --path godot --quit 2>&1 | tee godot_check.log; grep -qE "^SCRIPT ERROR:" godot_check.log && exit 1 || exit 0
+      - name: Import the project
+        run: godot --headless --path godot --import
+
+      - name: Test
+        run: godot --headless --path godot -s res://tests/run_tests.gd
+
+  conformance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that every implementation declares the same version
+        run: python3 conformance/check_versions.py
+
+      - name: Set up Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install Godot (headless)
+        run: |
+          wget -q "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
+          godot --headless --path godot --import
+
+      - name: Build
+        run: |
+          mvn --batch-mode -q -f java/pom.xml compile
+          npm --prefix js-ts ci
+          npm --prefix js-ts run build
+
+      - name: Behaviour suite
+        env:
+          GODOT: godot
+        run: python3 conformance/behaviour.py

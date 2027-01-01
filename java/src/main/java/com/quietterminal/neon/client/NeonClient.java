@@ -1,87 +1,99 @@
 package com.quietterminal.neon.client;
 
-import com.quietterminal.neon.core.*;
+import com.quietterminal.neon.core.AbstractLifecycle;
+import com.quietterminal.neon.core.AckTracker;
+import com.quietterminal.neon.core.DuplicateFilter;
+import com.quietterminal.neon.core.GamePacketHandler;
+import com.quietterminal.neon.core.NeonConfig;
+import com.quietterminal.neon.core.NeonPacket;
+import com.quietterminal.neon.core.NeonSocket;
+import com.quietterminal.neon.core.PacketHeader;
+import com.quietterminal.neon.core.PacketPayload;
+import com.quietterminal.neon.core.PacketType;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.net.SocketTimeoutException;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Relay-connected UDP client for the Neon multiplayer protocol.
+ * Relay-connected client for the Neon protocol.
  *
  * <p>
- * A {@code NeonClient} connects to a session hosted by a
- * {@link com.quietterminal.neon.host.NeonHost}
- * through a {@link com.quietterminal.neon.relay.NeonRelay}. The connection
- * handshake is synchronous;
- * ongoing packet processing is driven either by calling {@link #run()} in a
- * dedicated thread or by
- * periodically calling {@link #processPackets()} from the game loop.
+ * Call {@link #connect(int, String)} to join a session, then drive the client
+ * with {@link #run()} on a dedicated thread (or call {@link #processPackets()}
+ * from your own loop). The client pings the host periodically, acknowledges
+ * {@code SESSION_CONFIG}, and can rejoin with {@link #reconnect()} using the
+ * token it was issued. Its behaviour is identical in every QTI Neon
+ * implementation; see ARCHITECTURE.md.
  *
- * <p>
- * Typical usage:
- * 
  * <pre>{@code
  * NeonClient client = new NeonClient("player1", NeonConfig.defaults());
- * client.setSessionConfigCallback(cfg -> System.out.println("tick rate: " + cfg.tickRate()));
- * if (client.connect(sessionId, "relay.example.com:9000")) {
+ * client.setUnhandledPacketCallback((type, from, payload, seq) -> handle(type, from, payload));
+ * if (client.connect(42, "relay.example.com:7777"))
  *     Thread.ofVirtual().start(client::run);
- * }
  * }</pre>
  */
 public final class NeonClient extends AbstractLifecycle implements AutoCloseable {
 
     private static final Logger logger = Logger.getLogger(NeonClient.class.getName());
 
-    private NeonSocket socket;
+    private volatile NeonSocket socket;
     private final NeonConfig config;
     private final String name;
-    private SocketAddress relayAddr;
+    private volatile InetSocketAddress relayAddr;
     private volatile Byte clientId;
-    private volatile Integer sessionId;
-    private volatile Long sessionToken;
+    private volatile int sessionId;
+    private volatile long sessionToken;
+    private volatile PacketPayload.SessionConfig sessionConfig;
     private final AtomicInteger nextSequence = new AtomicInteger(0);
-    private volatile long lastPingTime = System.currentTimeMillis();
+    private final AckTracker reliable;
+    private final DuplicateFilter duplicates = new DuplicateFilter();
+    private volatile long lastPingMs;
+    private volatile boolean reconnecting;
 
-    private Consumer<PacketPayload.Pong> pongCallback;
-    private Consumer<PacketPayload.SessionConfig> sessionConfigCallback;
-    private Consumer<PacketPayload.PacketTypeRegistry> packetTypeRegistryCallback;
-    private TriConsumer<Byte, Byte, byte[]> unhandledPacketCallback;
-    private Consumer<Byte> disconnectCallback;
+    private volatile Consumer<PacketPayload.Pong> pongCallback;
+    private volatile Consumer<PacketPayload.SessionConfig> sessionConfigCallback;
+    private volatile Consumer<PacketPayload.PacketTypeRegistry> packetTypeRegistryCallback;
+    private volatile GamePacketHandler unhandledPacketCallback;
+    private volatile Consumer<Byte> disconnectCallback;
+    private volatile Consumer<Integer> deliveryFailedCallback;
 
     /**
-     * Creates a new client with the given display name and configuration.
-     * Binds a local UDP socket on an OS-assigned port.
+     * Creates a client.
      *
-     * @param name   player display name sent to the host during connection
+     * @param name   player name: 1–64 UTF-8 bytes, no control characters, no
+     *               leading or trailing
+     *               space (see {@link PacketPayload#isValidName(String)})
      * @param config protocol configuration
-     * @throws IOException if the local socket cannot be bound
+     * @throws IOException if the local socket cannot be opened
      */
     public NeonClient(String name, NeonConfig config) throws IOException {
         this.name = name;
         this.config = config;
+        this.reliable = new AckTracker(config.getReliablePacketTimeoutMs(), config.getReliablePacketMaxRetries());
         this.socket = new NeonSocket(config);
     }
 
     /**
-     * Connects to a session through a relay. Blocks until the relay accepts or
-     * denies the connection,
-     * or until the connection timeout elapses.
+     * Joins a session through the relay. Blocks until the host accepts or denies
+     * the request, or
+     * {@link NeonConfig#getClientConnectionTimeoutMs()} passes.
      *
      * @param sessionId    the session to join
-     * @param relayAddress relay address in {@code "host:port"} format
-     * @return {@code true} if the connection was accepted; {@code false} if denied
-     *         or timed out
+     * @param relayAddress relay address as {@code "host:port"}
+     * @return {@code true} if the client joined the session
      */
     public boolean connect(int sessionId, String relayAddress) {
-        this.sessionId = sessionId;
-        this.relayAddr = parseAddress(relayAddress);
         try {
+            this.sessionId = sessionId;
+            this.relayAddr = NeonSocket.parseAddress(relayAddress);
+            if (!PacketPayload.isValidName(name))
+                throw new IllegalArgumentException("Invalid player name");
             start();
             return true;
         } catch (Exception e) {
@@ -92,28 +104,44 @@ public final class NeonClient extends AbstractLifecycle implements AutoCloseable
 
     @Override
     protected void doStart() throws Exception {
+        socket.setExpectedPeer(relayAddr);
         if (config.isDtlsEnabled())
             socket.performClientHandshake(config.getSslContext(), relayAddr, config.getClientConnectionTimeoutMs());
-
         socket.sendPacket(NeonPacket.create(PacketType.CONNECT_REQUEST, nextSeq(), (byte) 0, (byte) 1,
                 new PacketPayload.ConnectRequest(PacketHeader.VERSION, name, sessionId, 0)), relayAddr);
+        PacketPayload.ConnectAccept accept = awaitAccept((byte) 0);
+        this.clientId = accept.clientId();
+        this.sessionToken = accept.token();
+        this.lastPingMs = System.currentTimeMillis();
+        logger.info("Connected as client " + (clientId & 0xFF) + " to session " + sessionId);
+    }
 
+    /**
+     * Waits for the CONNECT_ACCEPT (or CONNECT_DENY) answering a connect or
+     * reconnect request. Other
+     * packets are discarded.
+     *
+     * @param expectedId the client ID the accept must carry, or 0 to accept any
+     */
+    private PacketPayload.ConnectAccept awaitAccept(byte expectedId) throws IOException {
+        long deadline = System.currentTimeMillis() + config.getClientConnectionTimeoutMs();
         socket.setBlocking(true);
-        socket.setTimeout(config.getClientConnectionTimeoutMs());
         try {
             while (true) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0)
+                    throw new SocketTimeoutException("Connection timed out");
+                socket.setTimeout((int) remaining);
                 NeonSocket.ReceivedNeonPacket received = socket.receivePacket();
                 if (received == null)
                     throw new IOException("No response from relay");
-                if (received.packet().payload() instanceof PacketPayload.ConnectAccept ca) {
-                    this.clientId = ca.clientId();
-                    this.sessionToken = ca.token();
-                    logger.info("Connected as client " + (clientId & 0xFF) + " to session " + sessionId);
-                    return;
-                }
-                if (received.packet().payload() instanceof PacketPayload.ConnectDeny deny) {
-                    throw new IOException("Connection denied: " + deny.reason());
-                }
+                PacketPayload payload = received.packet().payload();
+                if (payload instanceof PacketPayload.ConnectAccept ca && ca.sessionId() == sessionId
+                        && (expectedId == 0 ? (ca.clientId() & 0xFF) >= 2 && (ca.clientId() & 0xFF) <= 254
+                                : ca.clientId() == expectedId))
+                    return ca;
+                if (payload instanceof PacketPayload.ConnectDeny deny)
+                    throw new DeniedException(deny.reason());
             }
         } catch (SocketTimeoutException e) {
             throw new IOException("Connection timed out", e);
@@ -123,11 +151,16 @@ public final class NeonClient extends AbstractLifecycle implements AutoCloseable
         }
     }
 
+    private static final class DeniedException extends IOException {
+        DeniedException(String reason) {
+            super("Connection denied: " + reason);
+        }
+    }
+
     @Override
     protected void doStop() throws Exception {
         try {
-            socket.sendPacket(NeonPacket.create(PacketType.DISCONNECT_NOTICE, nextSeq(),
-                    clientId != null ? clientId : (byte) 0, (byte) 0,
+            socket.sendPacket(NeonPacket.create(PacketType.DISCONNECT_NOTICE, nextSeq(), myId(), (byte) 0,
                     new PacketPayload.DisconnectNotice()), relayAddr);
         } catch (IOException ignored) {
         }
@@ -135,140 +168,152 @@ public final class NeonClient extends AbstractLifecycle implements AutoCloseable
     }
 
     /**
-     * Drives the client processing loop until {@link #stop()} is called or an
-     * unrecoverable
-     * IO error occurs. Drains inbound packets and fires auto-pings on each
-     * iteration.
-     * Intended to run in a dedicated virtual thread:
-     * 
-     * <pre>{@code
-     * Thread.ofVirtual().start(client::run);
-     * }</pre>
+     * Runs the client loop until the client stops. Intended to run on a dedicated
+     * thread.
      */
     public void run() {
         while (isRunning()) {
             try {
                 processPackets();
-                checkAutoPing();
                 Thread.sleep(config.getClientProcessingLoopSleepMs());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
             } catch (IOException e) {
-                if (!socket.isClosed()) {
+                if (!socket.isClosed())
                     logger.warning("IO error in client loop: " + e.getMessage());
-                }
                 break;
+            } catch (RuntimeException e) {
+                logger.log(Level.WARNING, "Unexpected error in client loop; continuing", e);
             }
         }
     }
 
     /**
-     * Drains all currently buffered inbound packets and fires the relevant
-     * callbacks.
-     * Use this instead of {@link #run()} when integrating with an external game
-     * loop.
-     *
-     * @throws IOException if a socket error occurs while receiving
+     * Handles every waiting packet, then sends the periodic ping and any due
+     * reliable resends. Call
+     * this from your own loop instead of {@link #run()} if you prefer.
      */
     public void processPackets() throws IOException {
+        if (reconnecting)
+            return;
         NeonSocket.ReceivedNeonPacket received;
-        while ((received = socket.receivePacket()) != null) {
+        while (isRunning() && (received = socket.receivePacket()) != null)
             handlePacket(received.packet());
+        if (isRunning())
+            tick(System.currentTimeMillis());
+    }
+
+    private void tick(long now) throws IOException {
+        if (now - lastPingMs >= config.getClientPingIntervalMs()) {
+            lastPingMs = now;
+            socket.sendPacket(NeonPacket.create(PacketType.PING, nextSeq(), myId(), (byte) 1,
+                    new PacketPayload.Ping(System.currentTimeMillis())), relayAddr);
+        }
+        AckTracker.Result result = reliable.process(now);
+        for (NeonPacket pkt : result.resend())
+            socket.sendPacket(pkt, relayAddr);
+        Consumer<Integer> cb = deliveryFailedCallback;
+        for (int seq : result.failed()) {
+            if (cb != null)
+                cb.accept(seq);
         }
     }
 
     private void handlePacket(NeonPacket packet) throws IOException {
         PacketHeader header = packet.header();
-        if (clientId != null && header.destinationId() != 0 && header.destinationId() != clientId) {
+        byte dest = header.destinationId();
+        if (dest != 0 && dest != myId())
             return;
-        }
+        byte sender = header.clientId();
         switch (packet.payload()) {
-            case PacketPayload.Pong p -> {
-                if (pongCallback != null)
-                    pongCallback.accept(p);
+            case PacketPayload.Pong pong -> {
+                Consumer<PacketPayload.Pong> cb = pongCallback;
+                if (cb != null)
+                    cb.accept(pong);
             }
-            case PacketPayload.SessionConfig sc ->
-                handleSessionConfig(sc, header.sequence());
+            case PacketPayload.SessionConfig sc -> {
+                if (sender != 1)
+                    return;
+                sessionConfig = sc;
+                socket.sendPacket(NeonPacket.create(PacketType.ACK, nextSeq(), myId(), (byte) 1,
+                        new PacketPayload.Ack(List.of(header.sequence()))), relayAddr);
+                Consumer<PacketPayload.SessionConfig> cb = sessionConfigCallback;
+                if (cb != null)
+                    cb.accept(sc);
+            }
             case PacketPayload.PacketTypeRegistry reg -> {
-                if (packetTypeRegistryCallback != null)
-                    packetTypeRegistryCallback.accept(reg);
+                if (sender != 1)
+                    return;
+                Consumer<PacketPayload.PacketTypeRegistry> cb = packetTypeRegistryCallback;
+                if (cb != null)
+                    cb.accept(reg);
             }
-            case PacketPayload.Ping ping ->
-                sendPong(ping.timestamp());
-            case @SuppressWarnings("unused") PacketPayload.DisconnectNotice ignored -> {
-                if (disconnectCallback != null)
-                    disconnectCallback.accept(header.clientId());
+            case PacketPayload.Ping ping -> {
+                if (sender != 0)
+                    socket.sendPacket(NeonPacket.create(PacketType.PONG, nextSeq(), myId(), sender,
+                            new PacketPayload.Pong(ping.timestamp())), relayAddr);
+            }
+            case PacketPayload.Ack ack -> {
+                for (short seq : ack.sequences())
+                    reliable.acknowledge(Short.toUnsignedInt(seq));
+            }
+            case PacketPayload.DisconnectNotice ignored -> {
+                Consumer<Byte> cb = disconnectCallback;
+                if (cb != null)
+                    cb.accept(sender);
             }
             case PacketPayload.GamePacket gp -> {
-                if (unhandledPacketCallback != null)
-                    unhandledPacketCallback.accept(header.packetType(), header.clientId(), gp.payload());
+                GamePacketHandler cb = unhandledPacketCallback;
+                if (cb != null)
+                    cb.onPacket(header.packetType(), sender, gp.payload(), Short.toUnsignedInt(header.sequence()));
             }
             default -> {
             }
         }
     }
 
-    private void handleSessionConfig(PacketPayload.SessionConfig sc, short sequence) throws IOException {
-        if (sessionConfigCallback != null)
-            sessionConfigCallback.accept(sc);
-        socket.sendPacket(NeonPacket.create(PacketType.ACK, nextSeq(),
-                clientId != null ? clientId : (byte) 0, (byte) 0,
-                new PacketPayload.Ack(List.of(sequence))), relayAddr);
-    }
-
-    private void sendPong(long timestamp) throws IOException {
-        socket.sendPacket(NeonPacket.create(PacketType.PONG, nextSeq(),
-                clientId != null ? clientId : (byte) 0, (byte) 1,
-                new PacketPayload.Pong(timestamp)), relayAddr);
-    }
-
-    private void checkAutoPing() throws IOException {
-        long now = System.currentTimeMillis();
-        if (now - lastPingTime >= config.getClientPingIntervalMs()) {
-            lastPingTime = now;
-            socket.sendPacket(NeonPacket.create(PacketType.PING, nextSeq(),
-                    clientId != null ? clientId : (byte) 0, (byte) 1,
-                    new PacketPayload.Ping(now)), relayAddr);
-        }
-    }
-
     /**
-     * Attempts to rejoin the last session using the stored session token.
-     * Uses the max reconnect attempts from configuration with exponential backoff.
-     * Creates a new socket if the existing one is closed.
-     *
-     * @return {@code true} if reconnection succeeded
+     * Rejoins the session with {@link NeonConfig#getClientMaxReconnectAttempts()}
+     * attempts.
      */
     public boolean reconnect() {
-        return reconnect(config.getClientMaxReconnectAttempts());
+        return reconnect(0);
     }
 
     /**
-     * Attempts to rejoin the last session using the stored session token,
-     * retrying up to {@code maxAttempts} times with exponential backoff.
+     * Rejoins the session using the stored token, for example after a network
+     * change or after
+     * {@link #stop()}. Attempts are spaced by an exponential backoff starting at
+     * {@link NeonConfig#getClientInitialReconnectDelayMs()}. A denial ends the
+     * attempts immediately.
+     * On success the client is running again; call {@link #run()} again if its loop
+     * had exited.
      *
-     * @param maxAttempts maximum number of reconnect attempts
-     * @return {@code true} if reconnection succeeded
+     * @param maxAttempts number of attempts; 0 or less uses the configured default
+     * @return {@code true} if the client rejoined
      */
     public boolean reconnect(int maxAttempts) {
-        if (sessionToken == null || sessionId == null || clientId == null || relayAddr == null) {
-            logger.warning("Cannot reconnect: missing session state");
+        Byte id = clientId;
+        if (id == null || relayAddr == null) {
+            logger.warning("Cannot reconnect: never connected");
             return false;
         }
-        if (socket.isClosed()) {
-            try {
-                socket = new NeonSocket(config);
-                if (config.isDtlsEnabled())
-                    socket.performClientHandshake(config.getSslContext(), relayAddr,
-                            config.getClientConnectionTimeoutMs());
-            } catch (IOException e) {
-                logger.warning("Failed to recreate socket for reconnect: " + e.getMessage());
-                return false;
-            }
+        State state = getState();
+        if (state == State.STARTING || state == State.STOPPING)
+            return false;
+        int attempts = maxAttempts > 0 ? maxAttempts : config.getClientMaxReconnectAttempts();
+        reconnecting = true;
+        try {
+            return reconnectLoop(id, attempts);
+        } finally {
+            reconnecting = false;
         }
+    }
+
+    private boolean reconnectLoop(byte id, int attempts) {
         long delay = config.getClientInitialReconnectDelayMs();
-        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        for (int attempt = 0; attempt < attempts; attempt++) {
             if (attempt > 0) {
                 try {
                     Thread.sleep(delay);
@@ -278,125 +323,178 @@ public final class NeonClient extends AbstractLifecycle implements AutoCloseable
                 }
                 delay = Math.min(delay * 2, config.getClientMaxReconnectDelayMs());
             }
-            if (attemptReconnect())
-                return true;
+            try {
+                if (attemptReconnect(id))
+                    return true;
+            } catch (DeniedException e) {
+                logger.warning("Reconnect failed: " + e.getMessage());
+                return false;
+            } catch (IOException e) {
+                logger.fine(() -> "Reconnect attempt failed: " + e.getMessage());
+            }
         }
         return false;
     }
 
-    private boolean attemptReconnect() {
-        try {
-            socket.sendPacket(NeonPacket.create(PacketType.RECONNECT_REQUEST, nextSeq(),
-                    clientId, (byte) 1,
-                    new PacketPayload.ReconnectRequest(sessionToken, sessionId, clientId)), relayAddr);
-
-            socket.setBlocking(true);
-            socket.setTimeout(config.getClientConnectionTimeoutMs());
-            try {
-                while (true) {
-                    NeonSocket.ReceivedNeonPacket received = socket.receivePacket();
-                    if (received == null)
-                        return false;
-                    if (received.packet().payload() instanceof PacketPayload.ConnectAccept ca) {
-                        this.sessionToken = ca.token();
-                        logger.info("Reconnected as client " + (clientId & 0xFF));
-                        return true;
-                    }
-                    if (received.packet().payload() instanceof PacketPayload.ConnectDeny d) {
-                        logger.warning("Reconnect denied: " + d.reason());
-                        return false;
-                    }
-                }
-            } catch (SocketTimeoutException e) {
-                return false;
-            } finally {
-                socket.setBlocking(false);
-                socket.setTimeout(0);
-            }
-        } catch (IOException e) {
-            logger.warning("Reconnect attempt failed: " + e.getMessage());
-            return false;
+    private boolean attemptReconnect(byte id) throws IOException {
+        if (socket.isClosed() || config.isDtlsEnabled()) {
+            if (!socket.isClosed())
+                socket.close();
+            socket = new NeonSocket(config);
+            socket.setExpectedPeer(relayAddr);
+            if (config.isDtlsEnabled())
+                socket.performClientHandshake(config.getSslContext(), relayAddr,
+                        config.getClientConnectionTimeoutMs());
         }
+        socket.sendPacket(NeonPacket.create(PacketType.RECONNECT_REQUEST, nextSeq(), id, (byte) 1,
+                new PacketPayload.ReconnectRequest(sessionToken, sessionId, id)), relayAddr);
+        PacketPayload.ConnectAccept accept = awaitAccept(id);
+        sessionToken = accept.token();
+        lastPingMs = System.currentTimeMillis();
+        forceRunning();
+        logger.info("Reconnected as client " + (id & 0xFF));
+        return true;
     }
 
     /**
-     * Sends a game-specific payload through the relay.
+     * Sends a game packet.
      *
-     * @param payload    raw payload bytes
-     * @param packetType application-defined packet type byte registered via
-     *                   {@link GamePacketRegistry}
-     * @param destId     destination client ID, or {@code 0} to broadcast to all
-     *                   session peers
+     * @param payload    payload bytes, at most the session's {@code maxPacketSize}
+     *                   once SESSION_CONFIG
+     *                   has arrived
+     * @param packetType type byte, {@code 0x10}–{@code 0xFF}
+     * @param destId     destination: 0 broadcasts to the whole session, 1 is the
+     *                   host, 2–254 a client
+     * @return the packet's sequence number (0–65535)
      * @throws IOException if the send fails
      */
-    public void sendPacket(byte[] payload, byte packetType, byte destId) throws IOException {
-        PacketHeader header = PacketHeader.create(packetType, nextSeq(),
-                clientId != null ? clientId : (byte) 0, destId);
-        socket.sendPacket(new NeonPacket(header, new PacketPayload.GamePacket(payload)), relayAddr);
+    public int sendPacket(byte[] payload, byte packetType, byte destId) throws IOException {
+        NeonPacket pkt = buildGamePacket(payload, packetType, destId);
+        socket.sendPacket(pkt, relayAddr);
+        return Short.toUnsignedInt(pkt.header().sequence());
     }
 
     /**
-     * Callback fired when a {@link PacketPayload.Pong} is received in response to
-     * an auto-ping.
+     * Sends a game packet to one peer and resends it until the peer acknowledges it
+     * with
+     * {@code acknowledgePacket}. If it is never acknowledged, the delivery failed
+     * callback fires.
+     *
+     * @param destId destination: 1 is the host, 2–254 a client
+     * @return the packet's sequence number (0–65535)
+     * @throws IOException if the send fails
      */
+    public int sendReliablePacket(byte[] payload, byte packetType, byte destId) throws IOException {
+        if (destId == 0)
+            throw new IllegalArgumentException("Reliable packets need a single destination (1-254)");
+        NeonPacket pkt = buildGamePacket(payload, packetType, destId);
+        socket.sendPacket(pkt, relayAddr);
+        reliable.track(pkt, System.currentTimeMillis());
+        return Short.toUnsignedInt(pkt.header().sequence());
+    }
+
+    /**
+     * Acknowledges a packet received from {@code senderId}, so a sender using
+     * {@code sendReliablePacket} stops resending it.
+     *
+     * @return {@code true} the first time this packet is acknowledged,
+     *         {@code false} for a duplicate
+     * @throws IOException if the ACK cannot be sent
+     */
+    public boolean acknowledgePacket(byte senderId, int sequence) throws IOException {
+        requireConnected();
+        socket.sendPacket(NeonPacket.create(PacketType.ACK, nextSeq(), myId(), senderId,
+                new PacketPayload.Ack(List.of((short) sequence))), relayAddr);
+        return duplicates.firstTime(senderId, sequence);
+    }
+
+    private NeonPacket buildGamePacket(byte[] payload, byte packetType, byte destId) {
+        requireConnected();
+        if ((packetType & 0xFF) < 0x10)
+            throw new IllegalArgumentException("Game packet types must be >= 0x10");
+        if ((destId & 0xFF) == 255)
+            throw new IllegalArgumentException("Invalid destination: 255");
+        PacketPayload.SessionConfig sc = sessionConfig;
+        if (sc != null && payload.length > sc.maxPacketSize())
+            throw new IllegalArgumentException("Payload of " + payload.length + " bytes exceeds maxPacketSize "
+                    + sc.maxPacketSize());
+        return new NeonPacket(PacketHeader.create(packetType, nextSeq(), myId(), destId),
+                new PacketPayload.GamePacket(payload));
+    }
+
+    private void requireConnected() {
+        if (clientId == null)
+            throw new IllegalStateException("Not connected");
+    }
+
+    /** Called with every PONG received. */
     public void setPongCallback(Consumer<PacketPayload.Pong> cb) {
         this.pongCallback = cb;
     }
 
     /**
-     * Callback fired when the host delivers a {@link PacketPayload.SessionConfig}.
-     * The client ACKs automatically.
+     * Called with the session parameters when the host sends SESSION_CONFIG (after
+     * it is ACKed).
      */
     public void setSessionConfigCallback(Consumer<PacketPayload.SessionConfig> cb) {
         this.sessionConfigCallback = cb;
     }
 
-    /**
-     * Callback fired when the host broadcasts its
-     * {@link PacketPayload.PacketTypeRegistry}.
-     */
+    /** Called with the host's game packet type registry. */
     public void setPacketTypeRegistryCallback(Consumer<PacketPayload.PacketTypeRegistry> cb) {
         this.packetTypeRegistryCallback = cb;
     }
 
     /**
-     * Callback fired for packets whose type is not handled internally.
-     * Arguments are {@code (packetType, senderId, payload)}.
+     * Called for every game packet (type {@code >= 0x10}) addressed to this client.
      */
-    public void setUnhandledPacketCallback(TriConsumer<Byte, Byte, byte[]> cb) {
+    public void setUnhandledPacketCallback(GamePacketHandler cb) {
         this.unhandledPacketCallback = cb;
     }
 
     /**
-     * Callback fired when a {@link PacketPayload.DisconnectNotice} is received for
-     * another peer. The argument is the disconnecting client's ID.
+     * Called with the client ID of a peer that disconnected; 1 means the host left
+     * and the session ended.
      */
     public void setDisconnectCallback(Consumer<Byte> cb) {
         this.disconnectCallback = cb;
     }
 
     /**
-     * Returns the client ID assigned by the host, or {@code null} if not yet
-     * connected.
+     * Called with the sequence number of a reliable packet that was never
+     * acknowledged.
+     */
+    public void setDeliveryFailedCallback(Consumer<Integer> cb) {
+        this.deliveryFailedCallback = cb;
+    }
+
+    /**
+     * The client ID assigned by the host, or {@code null} before the first
+     * successful connect.
      */
     public Byte getClientId() {
         return clientId;
     }
 
-    /** Returns the local address of the underlying UDP socket. */
+    /**
+     * The last SESSION_CONFIG received, or {@code null} if none has arrived yet.
+     */
+    public PacketPayload.SessionConfig getSessionConfig() {
+        return sessionConfig;
+    }
+
+    /** Returns the local address of the client's socket. */
     public InetSocketAddress getLocalAddress() throws IOException {
         return socket.getLocalAddress();
     }
 
-    private short nextSeq() {
-        return (short) nextSequence.getAndIncrement();
+    private byte myId() {
+        Byte id = clientId;
+        return id != null ? id : 0;
     }
 
-    private static InetSocketAddress parseAddress(String address) {
-        int lastColon = address.lastIndexOf(':');
-        return new InetSocketAddress(
-                address.substring(0, lastColon),
-                Integer.parseInt(address.substring(lastColon + 1)));
+    private short nextSeq() {
+        return (short) nextSequence.getAndIncrement();
     }
 
     @Override

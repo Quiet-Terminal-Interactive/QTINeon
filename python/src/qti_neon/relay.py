@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
-import enum
 import logging
 import time
-import threading
 from collections import deque
 from dataclasses import dataclass
 
 from ._config import NeonConfig
+from ._lifecycle import _Lifecycle
 from ._protocol import (
-    NeonPacket,
-    PacketType,
-    PacketHeader,
     ConnectAccept,
     ConnectDeny,
+    ConnectRequest,
     DisconnectNotice,
+    HostRegister,
+    NeonPacket,
+    PacketType,
+    Ping,
+    Pong,
+    ReconnectRequest,
 )
 from ._rate_limiter import _RateLimiter
-from ._session import _SessionManager
+from ._session import Address, _Peer, _SessionManager
 from ._socket import _NeonSocket
 
 logger = logging.getLogger(__name__)
@@ -28,179 +31,113 @@ logger = logging.getLogger(__name__)
 @dataclass
 class _PendingConnection:
     session_id: int
-    name: str
-    requested_at: float
+    requested_at_ms: float
 
 
 @dataclass
 class _PendingReconnect:
     session_id: int
     client_id: int
-    new_address: tuple[str, int]
-    requested_at: float
+    address: Address
+    requested_at_ms: float
 
 
-class _State(enum.Enum):
-    CREATED = "CREATED"
-    RUNNING = "RUNNING"
-    STOPPED = "STOPPED"
-    FAILED = "FAILED"
+def _now_ms() -> float:
+    return time.monotonic() * 1000.0
 
 
-class NeonRelay:
+class NeonRelay(_Lifecycle):
     """UDP relay server for the Neon multiplayer protocol.
 
-    Routes packets between session hosts and clients. The relay is stateless
-    with respect to game logic — it only understands protocol lifecycle packets
-    and routes everything else by destination ID.
-
-    Typical usage:
+    Routes packets between session hosts and clients. It manages session
+    membership, enforces per-source rate limits, mediates the connect and
+    reconnect handshakes and evicts silent peers. It never interprets game
+    packets. The exact behaviour is specified in ARCHITECTURE.md and is the
+    same in every QTI Neon implementation.
 
     ```python
     import threading
     from qti_neon import NeonRelay, NeonConfig
 
     relay = NeonRelay("0.0.0.0", NeonConfig())
-    thread = threading.Thread(target=relay.start_and_run, daemon=True)
-    thread.start()
-
-    # … later …
+    threading.Thread(target=relay.start_and_run, daemon=True).start()
+    # ... later ...
     relay.stop()
     ```
 
-    Subclasses can intercept packets by overriding `on_packet` and reply
-    with `send`:
-
-    ```python
-    class MyRelay(NeonRelay):
-        def on_packet(self, packet, source):
-            return False  # fall through to default handling
-    ```
+    Subclasses can intercept packets by overriding `on_packet` and reply with
+    `send`.
     """
 
     def __init__(self, bind_address: str, config: NeonConfig | None = None) -> None:
         """Create a relay bound to *bind_address* on ``config.relay_port``.
 
-        Args:
-            bind_address: IP address to bind (e.g. ``"0.0.0.0"`` for all interfaces).
-            config: Protocol configuration. Uses defaults when ``None``.
-
         Raises:
             OSError: if the socket cannot be bound.
         """
+        super().__init__()
         self._config = config or NeonConfig()
-        self._socket = _NeonSocket(
-            bind_address=(bind_address, self._config.relay_port),
-            config=self._config,
-        )
-        self._session_manager = _SessionManager()
-        self._rate_limiters: dict[tuple[str, int], _RateLimiter] = {}
-        # pending_connections and pending_by_session are only touched from the
-        # relay processing thread — no locking required.
-        self._pending_connections: dict[tuple[str, int], _PendingConnection] = {}
-        self._pending_by_session: dict[int, deque[tuple[str, int]]] = {}
+        self._socket = _NeonSocket(bind_address=(bind_address, self._config.relay_port), config=self._config)
+        self._sessions = _SessionManager()
+        self._rate_limiters: dict[Address, _RateLimiter] = {}
+        self._pending_connections: dict[Address, _PendingConnection] = {}
+        self._pending_by_session: dict[int, deque[Address]] = {}
         self._pending_reconnects: dict[str, _PendingReconnect] = {}
-        self._last_cleanup: float = time.monotonic()
-        self._state = _State.CREATED
-        self._state_lock = threading.Lock()
+        self._last_cleanup_ms = _now_ms()
 
     # ------------------------------------------------------------------ #
     # Lifecycle                                                            #
     # ------------------------------------------------------------------ #
 
-    def start(self) -> None:
-        """Initialise the relay without entering the processing loop.
-
-        Call `start_and_run` instead for typical use.
-
-        Raises:
-            RuntimeError: if called from a state other than ``CREATED``.
-        """
-        with self._state_lock:
-            if self._state is not _State.CREATED:
-                raise RuntimeError(f"Cannot start from state: {self._state.value}")
-            self._state = _State.RUNNING
+    def _do_start(self) -> None:
         if self._config.is_dtls_enabled:
             self._socket.enable_server_dtls(self._config.dtls_config)  # type: ignore[arg-type]
         logger.info("NeonRelay started on port %d", self._config.relay_port)
 
-    def stop(self) -> None:
-        """Signal the relay to stop and close the socket.
-
-        Raises:
-            RuntimeError: if the relay is not running.
-        """
-        with self._state_lock:
-            if self._state is not _State.RUNNING:
-                raise RuntimeError(f"Cannot stop from state: {self._state.value}")
-            self._state = _State.STOPPED
+    def _do_stop(self) -> None:
         self._socket.close()
 
     def start_and_run(self) -> None:
-        """Start the relay and block in the processing loop until `stop` is called.
+        """Start the relay and run its loop until `stop` is called.
 
-        Intended to run in a dedicated thread:
-
-        ```python
-        threading.Thread(target=relay.start_and_run, daemon=True).start()
-        ```
-
-        Raises:
-            OSError: if socket initialisation fails.
+        Intended to run on a dedicated thread.
         """
         self.start()
         self._run()
 
     def _run(self) -> None:
-        while self._state is _State.RUNNING:
+        while self.is_running:
             try:
                 self._process_packets()
-                self._perform_cleanup()
+                self._perform_cleanup(_now_ms())
                 time.sleep(self._config.relay_main_loop_sleep_ms / 1000.0)
-            except InterruptedError:
-                break
             except OSError as exc:
                 if not self._socket.is_closed:
                     logger.warning("IO error in relay loop: %s", exc)
                 break
-
-    @property
-    def is_running(self) -> bool:
-        """``True`` while the relay processing loop is active."""
-        return self._state is _State.RUNNING
+            except Exception:
+                logger.exception("Unexpected error in relay loop; continuing")
 
     def local_address(self) -> tuple[str, int]:
         """Return the local ``(host, port)`` the relay is bound to."""
         return self._socket.local_address()
 
-    def __enter__(self) -> "NeonRelay":
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        if self._state is _State.RUNNING:
-            self.stop()
-
     # ------------------------------------------------------------------ #
     # Extension hooks                                                      #
     # ------------------------------------------------------------------ #
 
-    def on_packet(self, packet: NeonPacket, source: tuple[str, int]) -> bool:
+    def on_packet(self, packet: NeonPacket, source: Address) -> bool:
         """Called for every packet that passes rate limiting, before default handling.
 
-        Override in a subclass to add custom handling. The default
-        implementation does nothing.
-
-        Args:
-            packet: The received packet.
-            source: The ``(host, port)`` the packet came from.
+        The default implementation does nothing.
 
         Returns:
             ``True`` to consume the packet and skip default handling.
         """
         return False
 
-    def send(self, packet: NeonPacket, dest: tuple[str, int]) -> None:
-        """Send *packet* to *dest*, encrypting via DTLS if a session exists."""
+    def send(self, packet: NeonPacket, dest: Address) -> None:
+        """Send *packet* to *dest*, encrypting it if a DTLS session with *dest* exists."""
         self._socket.send_packet(packet, dest)
 
     # ------------------------------------------------------------------ #
@@ -211,280 +148,284 @@ class NeonRelay:
         while True:
             result = self._socket.receive_packet()
             if result is None:
-                break
+                return
             packet, source = result
-            self._session_manager.update_last_seen(source)
-
+            now = _now_ms()
             limiter = self._rate_limiters.get(source)
             if limiter is None:
                 if len(self._rate_limiters) >= self._config.max_rate_limiters:
                     logger.debug("Rate limiter capacity reached; packet discarded from %s", source)
                     continue
-                limiter = _RateLimiter(self._config.max_packets_per_second)
+                limiter = _RateLimiter(self._config.max_packets_per_second, now)
                 self._rate_limiters[source] = limiter
-            if not limiter.allow_packet():
+            if not limiter.allow_packet(now):
                 logger.debug("Rate limited: %s", source)
                 continue
+            self._sessions.touch(source, now)
+            self._handle_packet(packet, source, now)
 
-            self._handle_packet(packet, source)
-
-    def _handle_packet(self, packet: NeonPacket, source: tuple[str, int]) -> None:
+    def _handle_packet(self, packet: NeonPacket, source: Address, now: float) -> None:
         if self.on_packet(packet, source):
             return
         payload = packet.payload
         match payload:
-            case _HostRegister():
-                self._handle_host_register(payload, source)
-            case _ConnectRequest():
-                self._handle_connect_request(payload, source, packet.header)
+            case HostRegister():
+                self._handle_host_register(payload, source, now)
+            case ConnectRequest():
+                self._handle_connect_request(payload, packet, source, now)
             case ConnectAccept():
-                self._handle_connect_accept(payload, source, packet.header)
-            case _ReconnectRequest():
-                self._handle_reconnect_request(payload, source)
+                self._handle_connect_accept(payload, packet, source, now)
+            case ConnectDeny():
+                self._handle_connect_deny(payload, packet, source)
+            case ReconnectRequest():
+                self._handle_reconnect_request(payload, packet, source, now)
             case DisconnectNotice():
-                self._handle_disconnect_notice(source, packet.header)
+                self._handle_disconnect_notice(packet, source)
             case _:
                 self._route_packet(packet, source)
 
-    def _handle_host_register(
-        self, req: "_HostRegister", source: tuple[str, int]
-    ) -> None:
-        if req.session_id <= 0:
-            logger.warning("Rejected HOST_REGISTER: invalid session_id=%d", req.session_id)
+    def _handle_host_register(self, req: HostRegister, source: Address, now: float) -> None:
+        sid = req.session_id
+        if sid <= 0:
+            logger.warning("Rejected HOST_REGISTER: invalid session_id=%d", sid)
             return
-        self._session_manager.register_host(req.session_id, source)
-        logger.info("Host registered for session %d from %s", req.session_id, source)
-        accept = ConnectAccept(
-            client_id=1,
-            session_id=req.session_id,
-            token=req.host_token,
-        )
+        existing = self._sessions.host(sid)
+        if existing is not None and existing.address != source:
+            self._send_deny(source, "Session already exists")
+            return
+        if existing is None:
+            other = self._sessions.peer_at(source)
+            if other is not None:
+                self._remove_member(other, 0)
+            self._sessions.register_host(sid, source, now)
+            logger.info("Host registered for session %d from %s", sid, source)
         self._socket.send_packet(
-            NeonPacket.create(PacketType.CONNECT_ACCEPT, 0, 0, 1, accept),
+            NeonPacket.create(PacketType.CONNECT_ACCEPT, 0, 0, 1, ConnectAccept(1, sid, req.host_token)),
             source,
         )
 
     def _handle_connect_request(
-        self,
-        req: "_ConnectRequest",
-        source: tuple[str, int],
-        header: PacketHeader,
+        self, req: ConnectRequest, packet: NeonPacket, source: Address, now: float
     ) -> None:
-        host = self._session_manager.get_host(req.session_id)
+        if self._is_host_address(source):
+            return
+        sid = req.session_id
+        host = self._sessions.host(sid)
         if host is None:
             self._send_deny(source, "Session not found")
             return
-        if self._session_manager.get_client_count(req.session_id) >= self._config.max_clients_per_session:
+        if source in self._pending_connections:
+            return
+        if self._sessions.total_clients() >= self._config.max_total_connections:
+            self._send_deny(source, "Relay full")
+            return
+        if self._sessions.client_count(sid) >= self._config.max_clients_per_session:
             self._send_deny(source, "Session full")
             return
         if len(self._pending_connections) >= self._config.max_pending_connections:
             self._send_deny(source, "Relay busy")
             return
-
-        self._pending_connections[source] = _PendingConnection(
-            session_id=req.session_id,
-            name=req.name,
-            requested_at=time.monotonic(),
-        )
-        queue = self._pending_by_session.setdefault(req.session_id, deque())
-        queue.append(source)
-
+        self._pending_connections[source] = _PendingConnection(sid, now)
+        self._pending_by_session.setdefault(sid, deque()).append(source)
         self._socket.send_packet(
-            NeonPacket.create(
-                PacketType.CONNECT_REQUEST,
-                header.sequence,
-                header.client_id,
-                1,
-                req,
-            ),
-            host,
+            NeonPacket.create(PacketType.CONNECT_REQUEST, packet.header.sequence, 0, 1, req), host.address
         )
 
     def _handle_connect_accept(
-        self,
-        accept: ConnectAccept,
-        source: tuple[str, int],
-        header: PacketHeader,
+        self, accept: ConnectAccept, packet: NeonPacket, source: Address, now: float
     ) -> None:
-        client_id = accept.client_id
-        session_id = accept.session_id
-
-        if client_id == 1:
-            # Relay acknowledges its own host registration — ignore.
-            logger.debug("Ignoring CONNECT_ACCEPT(client_id=1) from %s", source)
+        sid = accept.session_id
+        cid = accept.client_id
+        host = self._sessions.host(sid)
+        if host is None or host.address != source:
+            logger.debug("Ignoring CONNECT_ACCEPT from non-host %s", source)
             return
+        if not 2 <= cid <= 254:
+            return
+        forward = NeonPacket.create(PacketType.CONNECT_ACCEPT, packet.header.sequence, 1, cid, accept)
 
-        reconnect_key = f"{session_id}:{client_id}"
-        reconnect = self._pending_reconnects.pop(reconnect_key, None)
+        reconnect = self._pending_reconnects.pop(_reconnect_key(sid, cid), None)
         if reconnect is not None:
-            self._session_manager.update_peer_address(
-                session_id, client_id, reconnect.new_address
-            )
-            self._socket.send_packet(
-                NeonPacket.create(
-                    PacketType.CONNECT_ACCEPT,
-                    header.sequence,
-                    header.client_id,
-                    client_id,
-                    accept,
-                ),
-                reconnect.new_address,
-            )
-            logger.info(
-                "Reconnect confirmed: client %d session %d", client_id, session_id
-            )
+            self._sessions.bind(sid, cid, reconnect.address, now)
+            self._socket.send_packet(forward, reconnect.address)
+            logger.info("Reconnect confirmed: client %d session %d", cid, sid)
             return
 
-        queue = self._pending_by_session.get(session_id)
-        client_addr = queue.popleft() if queue else None
+        client_addr = self._pop_pending(sid)
         if client_addr is None:
-            logger.warning(
-                "CONNECT_ACCEPT for session %d but no pending clients", session_id
-            )
+            logger.warning("CONNECT_ACCEPT for session %d but no pending clients", sid)
             return
-        if not queue:
-            self._pending_by_session.pop(session_id, None)
+        self._sessions.bind(sid, cid, client_addr, now)
+        self._socket.send_packet(forward, client_addr)
+        logger.info("Client %d joined session %d", cid, sid)
 
-        self._pending_connections.pop(client_addr, None)
-        self._session_manager.register_peer(session_id, client_id, client_addr)
-        self._socket.send_packet(
-            NeonPacket.create(
-                PacketType.CONNECT_ACCEPT,
-                header.sequence,
-                header.client_id,
-                client_id,
-                accept,
-            ),
-            client_addr,
-        )
-        logger.info("Client %d joined session %d", client_id, session_id)
+    def _handle_connect_deny(self, deny: ConnectDeny, packet: NeonPacket, source: Address) -> None:
+        sender = self._sessions.peer_at(source)
+        if sender is None or not sender.is_host:
+            return
+        sid = sender.session_id
+        dest = packet.header.destination_id
+        if 2 <= dest <= 254:
+            reconnect = self._pending_reconnects.pop(_reconnect_key(sid, dest), None)
+            if reconnect is not None:
+                self._socket.send_packet(
+                    NeonPacket.create(PacketType.CONNECT_DENY, packet.header.sequence, 1, dest, deny),
+                    reconnect.address,
+                )
+                return
+        client_addr = self._pop_pending(sid)
+        if client_addr is not None:
+            self._socket.send_packet(
+                NeonPacket.create(PacketType.CONNECT_DENY, packet.header.sequence, 1, 0, deny), client_addr
+            )
 
     def _handle_reconnect_request(
-        self, req: "_ReconnectRequest", source: tuple[str, int]
+        self, req: ReconnectRequest, packet: NeonPacket, source: Address, now: float
     ) -> None:
-        host = self._session_manager.get_host(req.session_id)
+        if self._is_host_address(source):
+            return
+        sid = req.session_id
+        host = self._sessions.host(sid)
         if host is None:
             self._send_deny(source, "Session not found")
             return
-        key = f"{req.session_id}:{req.previous_client_id}"
-        new_reconnect = key not in self._pending_reconnects
-        if new_reconnect and len(self._pending_reconnects) >= self._config.max_pending_connections:
+        key = _reconnect_key(sid, req.previous_client_id)
+        is_new = key not in self._pending_reconnects
+        if is_new and len(self._pending_reconnects) >= self._config.max_pending_connections:
             self._send_deny(source, "Relay busy")
             return
-        self._pending_reconnects[key] = _PendingReconnect(
-            session_id=req.session_id,
-            client_id=req.previous_client_id,
-            new_address=source,
-            requested_at=time.monotonic(),
-        )
-        if new_reconnect:
+        self._pending_reconnects[key] = _PendingReconnect(sid, req.previous_client_id, source, now)
+        if is_new:
             self._socket.send_packet(
                 NeonPacket.create(
-                    PacketType.RECONNECT_REQUEST,
-                    0,
-                    req.previous_client_id,
-                    1,
-                    req,
+                    PacketType.RECONNECT_REQUEST, packet.header.sequence, req.previous_client_id, 1, req
                 ),
-                host,
+                host.address,
             )
 
-    def _handle_disconnect_notice(
-        self, source: tuple[str, int], header: PacketHeader
-    ) -> None:
-        session_id = self._session_manager.get_session_for_peer(source)
-        if session_id is not None:
-            notice_bytes = NeonPacket.create(
-                PacketType.DISCONNECT_NOTICE,
-                header.sequence,
-                header.client_id,
-                0,
-                DisconnectNotice(),
-            ).to_bytes()
-            for peer in self._session_manager.get_all_peers_except(session_id, source):
-                self._socket.send(notice_bytes, peer)
-
-        self._session_manager.remove_peer(source)
-        self._pending_connections.pop(source, None)
+    def _handle_disconnect_notice(self, packet: NeonPacket, source: Address) -> None:
+        peer = self._sessions.peer_at(source)
+        if peer is not None:
+            self._remove_member(peer, packet.header.sequence)
+        pending = self._pending_connections.pop(source, None)
+        if pending is not None:
+            self._discard_pending(pending.session_id, source)
+        for key in [k for k, r in self._pending_reconnects.items() if r.address == source]:
+            del self._pending_reconnects[key]
         self._rate_limiters.pop(source, None)
         self._socket.remove_dtls_session(source)
 
-    def _route_packet(self, packet: NeonPacket, source: tuple[str, int]) -> None:
-        session_id = self._session_manager.get_session_for_peer(source)
-        if session_id is None:
+    def _route_packet(self, packet: NeonPacket, source: Address) -> None:
+        sender = self._sessions.peer_at(source)
+        if sender is None:
             logger.debug("Unroutable from %s: not in any session", source)
             return
-
-        dest_id = packet.header.destination_id
-        raw = packet.to_bytes()
-
-        if dest_id == 0:
-            peers = self._session_manager.get_all_peers_except(session_id, source)
-            if not peers:
-                logger.debug("Unroutable from %s: no peers to broadcast to", source)
-                return
-            for peer in peers:
-                self._socket.send(raw, peer)
-        else:
-            dest = self._session_manager.get_peer_address(session_id, dest_id)
-            if dest is None:
-                logger.debug(
-                    "Unroutable from %s: destination client %d not found", source, dest_id
-                )
-                return
-            self._socket.send(raw, dest)
-
-    def _send_deny(self, dest: tuple[str, int], reason: str) -> None:
-        self._socket.send_packet(
-            NeonPacket.create(PacketType.CONNECT_DENY, 0, 0, 0, ConnectDeny(reason)),
-            dest,
-        )
-
-    # ------------------------------------------------------------------ #
-    # Cleanup                                                              #
-    # ------------------------------------------------------------------ #
-
-    def _perform_cleanup(self) -> None:
-        now = time.monotonic()
-        if now - self._last_cleanup < self._config.relay_cleanup_interval_ms / 1000.0:
+        header = packet.header
+        if header.client_id != sender.client_id:
+            logger.debug("Dropped packet with spoofed sender ID from %s", source)
             return
-        self._last_cleanup = now
+        if (
+            header.packet_type in (PacketType.SESSION_CONFIG, PacketType.PACKET_TYPE_REGISTRY)
+            and not sender.is_host
+        ):
+            return
+        if isinstance(packet.payload, Ping) and header.destination_id == 0:
+            self._socket.send_packet(
+                NeonPacket.create(PacketType.PONG, 0, 0, sender.client_id, Pong(packet.payload.timestamp)),
+                source,
+            )
+            return
+        data = packet.to_bytes()
+        if header.destination_id == 0:
+            for member in self._sessions.members(sender.session_id):
+                if member is not sender:
+                    self._socket.send(data, member.address)
+            return
+        dest = self._sessions.member(sender.session_id, header.destination_id)
+        if dest is None or dest is sender:
+            logger.debug("Unroutable from %s: destination %d not found", source, header.destination_id)
+            return
+        self._socket.send(data, dest.address)
 
-        self._session_manager.remove_stale(self._config.relay_client_timeout_ms)
+    # ------------------------------------------------------------------ #
+    # Helpers                                                              #
+    # ------------------------------------------------------------------ #
 
-        cutoff = now - self._config.relay_client_timeout_ms / 1000.0
-        stale_conns = [
-            addr
-            for addr, conn in self._pending_connections.items()
-            if conn.requested_at < cutoff
-        ]
-        for addr in stale_conns:
-            conn = self._pending_connections.pop(addr)
-            queue = self._pending_by_session.get(conn.session_id)
-            if queue is not None:
-                try:
-                    queue.remove(addr)
-                except ValueError:
-                    pass
-                if not queue:
-                    self._pending_by_session.pop(conn.session_id, None)
+    def _remove_member(self, peer: _Peer, sequence: int) -> None:
+        """Remove *peer* and tell the rest of its session; removing a host ends the session."""
+        notice = NeonPacket.create(PacketType.DISCONNECT_NOTICE, sequence, peer.client_id, 0, DisconnectNotice())
+        data = notice.to_bytes()
+        members = self._sessions.members(peer.session_id)
+        if peer.is_host:
+            sid = peer.session_id
+            self._sessions.remove_session(sid)
+            self._pending_by_session.pop(sid, None)
+            for addr in [a for a, p in self._pending_connections.items() if p.session_id == sid]:
+                del self._pending_connections[addr]
+            for key in [k for k, r in self._pending_reconnects.items() if r.session_id == sid]:
+                del self._pending_reconnects[key]
+            logger.info("Session %d closed", sid)
+        else:
+            self._sessions.remove(peer)
+            logger.info("Client %d left session %d", peer.client_id, peer.session_id)
+        for member in members:
+            if member is not peer:
+                self._socket.send(data, member.address)
 
-        stale_rc = [
-            k for k, rc in self._pending_reconnects.items() if rc.requested_at < cutoff
-        ]
-        for k in stale_rc:
-            del self._pending_reconnects[k]
+    def _is_host_address(self, address: Address) -> bool:
+        peer = self._sessions.peer_at(address)
+        return peer is not None and peer.is_host
 
-        limiter_expiry_s = self._config.relay_client_timeout_ms / 1000.0
-        stale_limiters = [
-            k for k, v in self._rate_limiters.items()
-            if now - v.last_access > limiter_expiry_s
-        ]
-        for k in stale_limiters:
-            del self._rate_limiters[k]
+    def _pop_pending(self, session_id: int) -> Address | None:
+        queue = self._pending_by_session.get(session_id)
+        if not queue:
+            return None
+        addr = queue.popleft()
+        if not queue:
+            del self._pending_by_session[session_id]
+        self._pending_connections.pop(addr, None)
+        return addr
+
+    def _discard_pending(self, session_id: int, address: Address) -> None:
+        queue = self._pending_by_session.get(session_id)
+        if queue is not None:
+            try:
+                queue.remove(address)
+            except ValueError:
+                pass
+            if not queue:
+                del self._pending_by_session[session_id]
+
+    def _send_deny(self, dest: Address, reason: str) -> None:
+        self._socket.send_packet(NeonPacket.create(PacketType.CONNECT_DENY, 0, 0, 0, ConnectDeny(reason)), dest)
+
+    def _perform_cleanup(self, now: float) -> None:
+        if now - self._last_cleanup_ms < self._config.relay_cleanup_interval_ms:
+            return
+        self._last_cleanup_ms = now
+        timeout = self._config.relay_client_timeout_ms
+        self._socket.expire_dtls_sessions(timeout)
+
+        for peer in self._sessions.stale_peers(now, timeout):
+            if self._sessions.peer_at(peer.address) is peer:
+                logger.info(
+                    "Evicting silent %s of session %d",
+                    "host" if peer.is_host else f"client {peer.client_id}",
+                    peer.session_id,
+                )
+                self._remove_member(peer, 0)
+
+        for addr, pending in list(self._pending_connections.items()):
+            if now - pending.requested_at_ms > timeout:
+                del self._pending_connections[addr]
+                self._discard_pending(pending.session_id, addr)
+        for key, r in list(self._pending_reconnects.items()):
+            if now - r.requested_at_ms > timeout:
+                del self._pending_reconnects[key]
+        for addr, limiter in list(self._rate_limiters.items()):
+            if now - limiter.last_access_ms > timeout:
+                del self._rate_limiters[addr]
 
 
-# Local imports to avoid forward-reference issues in match statements
-from ._protocol import HostRegister as _HostRegister
-from ._protocol import ConnectRequest as _ConnectRequest
-from ._protocol import ReconnectRequest as _ReconnectRequest
+def _reconnect_key(session_id: int, client_id: int) -> str:
+    return f"{session_id}:{client_id}"

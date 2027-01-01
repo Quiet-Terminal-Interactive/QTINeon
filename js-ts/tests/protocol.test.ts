@@ -5,7 +5,6 @@ import {
   HEADER_SIZE,
   PacketType,
   packetTypeFromByte,
-  signed16,
   buildHeader,
   serializeHeader,
   parseHeader,
@@ -57,25 +56,6 @@ describe("packetTypeFromByte", () => {
   });
   it("throws on unknown reserved type", () => {
     expect(() => packetTypeFromByte(0x09)).toThrow();
-  });
-});
-
-describe("signed16", () => {
-  it("handles positive values", () => expect(signed16(5)).toBe(5));
-  it("handles zero", () => expect(signed16(0)).toBe(0));
-  it("handles wrap-around boundary", () => {
-    expect(signed16(0x7fff)).toBe(32767);
-    expect(signed16(0x8000)).toBe(-32768);
-    expect(signed16(0xffff)).toBe(-1);
-  });
-  it("duplicate detection: newer - older > 0", () => {
-    expect(signed16(10 - 5)).toBeGreaterThan(0);
-  });
-  it("duplicate detection: 1 - 65535 wraps correctly (1 is newer)", () => {
-    expect(signed16(1 - 65535)).toBeGreaterThan(0);
-  });
-  it("duplicate detection: same seq is not newer", () => {
-    expect(signed16(5 - 5)).toBeLessThanOrEqual(0);
   });
 });
 

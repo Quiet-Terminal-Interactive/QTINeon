@@ -142,7 +142,7 @@ class DtlsIntegrationTest {
         CountDownLatch latch = new CountDownLatch(1);
         AtomicBoolean hostGotPacket = new AtomicBoolean(false);
 
-        host.setUnhandledPacketCallback((type, sender, payload) -> {
+        host.setUnhandledPacketCallback((type, sender, payload, seq) -> {
             hostGotPacket.set(true);
             latch.countDown();
         });

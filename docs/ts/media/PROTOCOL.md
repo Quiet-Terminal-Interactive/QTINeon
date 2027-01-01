@@ -1,6 +1,6 @@
 # Neon Wire Protocol
 
-Version 1 — all multi-byte fields are **little-endian**.
+Version 1 — all multi-byte fields are **little-endian**. QTI Neon 2.0.0 libraries still speak version 1, so they interoperate with 1.x peers. `conformance/vectors.json` holds byte-exact examples of valid and invalid packets that every implementation is tested against.
 
 ## Packet Structure
 
@@ -9,7 +9,7 @@ Every packet is a fixed 8-byte header followed by a variable-length payload.
 ```
 Offset  Size  Field
 ──────────────────────────────────────────────
-  0      2    Magic        (0x4E45 "NE")
+  0      2    Magic        (0x4E45; bytes 0x45 0x4E)
   2      1    Version      (currently 0x01)
   3      1    Packet Type  (see table below)
   4      2    Sequence     (uint16, wraps 65535→0)
@@ -50,11 +50,11 @@ All payloads follow the 8-byte header. All multi-byte fields are little-endian. 
 
 ### CONNECT_ACCEPT (0x02)
 
-| Offset | Size | Field       | Type  | Notes                       |
-| ------ | ---- | ----------- | ----- | --------------------------- |
-| 0      | 1    | `clientId`  | uint8 | assigned by host/relay      |
-| 1      | 4    | `sessionId` | int32 |                             |
-| 5      | 8    | `token`     | int64 | session token for reconnect |
+| Offset | Size | Field       | Type   | Notes                                    |
+| ------ | ---- | ----------- | ------ | ---------------------------------------- |
+| 0      | 1    | `clientId`  | uint8  | assigned by host/relay                   |
+| 1      | 4    | `sessionId` | int32  |                                          |
+| 5      | 8    | `token`     | uint64 | reconnect token (host: random, non-zero) |
 
 ### CONNECT_DENY (0x03)
 
@@ -92,22 +92,22 @@ Each **PacketTypeEntry**:
 
 ### HOST_REGISTER (0x06)
 
-| Offset | Size | Field       | Type  | Notes |
-| ------ | ---- | ----------- | ----- | ----- |
-| 0      | 4    | `sessionId` | int32 |       |
-| 4      | 8    | `hostToken` | int64 |       |
+| Offset | Size | Field       | Type   | Notes            |
+| ------ | ---- | ----------- | ------ | ---------------- |
+| 0      | 4    | `sessionId` | int32  |                  |
+| 4      | 8    | `hostToken` | uint64 | random, non-zero |
 
 ### PING (0x0B)
 
-| Offset | Size | Field       | Type  | Notes                |
-| ------ | ---- | ----------- | ----- | -------------------- |
-| 0      | 8    | `timestamp` | int64 | sender wall-clock ms |
+| Offset | Size | Field       | Type   | Notes                                     |
+| ------ | ---- | ----------- | ------ | ----------------------------------------- |
+| 0      | 8    | `timestamp` | uint64 | sender wall-clock ms since the Unix epoch |
 
 ### PONG (0x0C)
 
-| Offset | Size | Field               | Type  | Notes            |
-| ------ | ---- | ------------------- | ----- | ---------------- |
-| 0      | 8    | `originalTimestamp` | int64 | echoed from PING |
+| Offset | Size | Field               | Type   | Notes            |
+| ------ | ---- | ------------------- | ------ | ---------------- |
+| 0      | 8    | `originalTimestamp` | uint64 | echoed from PING |
 
 ### DISCONNECT_NOTICE (0x0D)
 
@@ -115,18 +115,18 @@ Empty payload (0 bytes).
 
 ### ACK (0x0E)
 
-| Offset | Size | Field       | Type    | Notes     |
-| ------ | ---- | ----------- | ------- | --------- |
-| 0      | 2    | `count`     | uint16  | 0–100     |
-| 2      | 2×K  | `sequences` | int16[] | K = count |
+| Offset | Size | Field       | Type     | Notes     |
+| ------ | ---- | ----------- | -------- | --------- |
+| 0      | 2    | `count`     | uint16   | 0–100     |
+| 2      | 2×K  | `sequences` | uint16[] | K = count |
 
 ### RECONNECT_REQUEST (0x0F)
 
-| Offset | Size | Field              | Type  | Notes                        |
-| ------ | ---- | ------------------ | ----- | ---------------------------- |
-| 0      | 8    | `token`            | int64 | from original CONNECT_ACCEPT |
-| 8      | 4    | `sessionId`        | int32 |                              |
-| 12     | 1    | `previousClientId` | uint8 |                              |
+| Offset | Size | Field              | Type   | Notes                          |
+| ------ | ---- | ------------------ | ------ | ------------------------------ |
+| 0      | 8    | `token`            | uint64 | from the latest CONNECT_ACCEPT |
+| 8      | 4    | `sessionId`        | int32  |                                |
+| 12     | 1    | `previousClientId` | uint8  |                                |
 
 ### GAME_PACKET (0x10–0xFF)
 
@@ -146,11 +146,11 @@ Client                Relay                 Host
   │                     │◄─CONNECT_ACCEPT──────│  (assigns clientId, token)
   │◄────CONNECT_ACCEPT──│                     │
   │                     │◄─SESSION_CONFIG──────│  (reliably, dest=clientId)
+  │                     │◄─PACKET_TYPE_REGISTRY│  (sent right after SESSION_CONFIG)
   │◄────SESSION_CONFIG──│                     │
+  │◄─PACKET_TYPE_REG────│                     │
   │──ACK────────────────►│                     │
   │                     │──ACK────────────────►│
-  │                     │◄─PACKET_TYPE_REGISTRY│
-  │◄─PACKET_TYPE_REG────│                     │
   │                     │                     │
   │          [session active]                 │
 ```
@@ -182,10 +182,7 @@ Client (new addr)     Relay                 Host
   │         [session resumed]                 │
 ```
 
-If the host sends `CONNECT_DENY` instead, the current relay does not attach that denial to the
-buffered reconnect attempt. The denial is routed like any other packet and may be dropped as
-unroutable if the old client mapping has already been removed. The buffered reconnect address is
-discarded later by relay cleanup.
+If the host sends `CONNECT_DENY` instead (destination = the client's previous ID), the relay forwards the denial to the reconnecting address and drops the buffered attempt. The member's address is not changed.
 
 ## Disconnect Flow
 
@@ -200,19 +197,17 @@ Client                Relay                 Host / Peers
 
 ## Routing Rules (Relay)
 
-| Destination ID | Action                                       |
-| -------------- | -------------------------------------------- |
-| `0`            | Broadcast to all session peers except sender |
-| `1`            | Unicast to host                              |
-| `2-255`        | Unicast to that client, if registered        |
+| Destination ID | Action                                                       |
+| -------------- | ------------------------------------------------------------ |
+| `0`            | Broadcast to all other members of the sender's session       |
+| `1`-`254`      | Unicast to that member of the sender's session, if it exists |
+| other          | Discarded                                                    |
 
-Packets for an unknown destination are silently discarded and logged at `FINE`.
+The sender must be a session member whose header client ID matches the ID it was assigned. `SESSION_CONFIG` and `PACKET_TYPE_REGISTRY` are routed only from the host, and a `PING` to destination 0 is answered by the relay itself. The full rules, including the handshake packets, are in [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## DTLS
 
-All Neon traffic can be optionally encrypted with DTLS 1.2/1.3. DTLS is relay-terminated: each
-peer performs a separate handshake with the relay. The Neon packet exchange is identical whether
-DTLS is enabled or not — encryption is transparent to the protocol.
+All Neon traffic can be optionally encrypted with DTLS 1.2. DTLS is relay-terminated: each peer performs a separate handshake with the relay, and verifies the relay certificate as described in [ARCHITECTURE.md](ARCHITECTURE.md). The Neon packet exchange is identical whether DTLS is enabled or not — encryption is transparent to the protocol.
 
 When DTLS is active, the connection flow gains a handshake step before `CONNECT_REQUEST` /
 `HOST_REGISTER`:
@@ -235,28 +230,32 @@ Host / Client         Relay
       │  [all subsequent Neon packets encrypted as DTLS application_data]
 ```
 
-DTLS records are distinguished from Neon packets by their first byte: `0x14–0x17` (DTLS 1.2
-content types) or `0x20–0x3F` (DTLS 1.3 unified header). The Neon magic bytes `0x4E 0x45`
-("NE") fall outside both ranges, so there is no ambiguity.
+DTLS records are distinguished from Neon packets by their first byte: `0x14–0x17` (DTLS 1.2 content types) or `0x20–0x3F` (the DTLS 1.3 unified header, reserved so that a later version can use DTLS 1.3). The first byte of a Neon packet, `0x45`, falls outside both ranges, so there is no ambiguity.
+
+## Decoding Rules
+
+A receiver discards the whole packet if any of these holds:
+
+- it is shorter than the 8-byte header, or the magic is not `0x4E45`, or the version is not `1`;
+- the type is `0x00` or `0x07`-`0x0A` (reserved);
+- the payload is shorter than its fixed fields, or a length field points past the end;
+- a name is empty or over 64 bytes, a deny reason is empty or over 256 bytes, a registry entry name is over 64 bytes, or a registry or ACK has more than 100 entries;
+- a string is not well-formed UTF-8.
+
+Bytes after a complete payload are ignored. Senders never produce a packet that a receiver would discard: encoders refuse such values.
 
 ## Sequence Numbers
 
-Sequence numbers are unsigned 16-bit integers that wrap `65535 → 0`. Duplicate detection uses signed subtraction: a packet with sequence `s` is a duplicate of last-seen `l` when `(short)(s - l) ≤ 0`. This correctly handles wrap-around.
+Each sender numbers its packets with an unsigned 16-bit counter that wraps `65535 → 0`. A reliable packet keeps the sequence it was first sent with when it is resent. A receiver detects duplicates by remembering the last 1024 sequences it acknowledged for each sender.
 
 ## Rate Limiting
 
-The relay enforces a per-source packet rate limit (default 100 pps). Sources exceeding this limit are
-silently dropped and logged at `FINE`. `RateLimiter` tracks violations and reports throttled after
-more than 10 violations, but the relay currently does not apply separate behavior for throttled
-sources beyond continuing to drop packets while tokens are exhausted.
+The relay gives each source address a token bucket of `maxPacketsPerSecond` tokens (default 100). The bucket refills to full once a second has passed since its last refill. Each packet takes a token, and packets that arrive with none left are dropped.
 
 ## Reliable Delivery
 
-Only `SESSION_CONFIG` uses reliability by default. Its retransmission is host-managed with
-`AckStateMachine`, and clients automatically ACK received `SESSION_CONFIG` packets. Reliability is
-also opt-in for game packets via `ReliablePacketManager`:
+`SESSION_CONFIG` is always delivered reliably. The host resends it until the client ACKs its sequence, and clients ACK every `SESSION_CONFIG` from the host automatically. Game packets are reliable when sent with `sendReliablePacket`:
 
-- Sender tracks unACKed packets with a timeout
-- On timeout: retransmit (up to `reliablePacketMaxRetries` times)
-- On exhaustion: fire `onDeliveryFailed` callback
-- Receiver deduplicates using per-sender sequence tracking
+- the sender resends the same bytes every `reliablePacketTimeoutMs` until an `ACK` carrying its sequence arrives from the destination;
+- after `reliablePacketMaxRetries` resends, the next timeout reports the packet to the delivery-failed callback;
+- the receiver calls `acknowledgePacket(sender, sequence)`, which sends the `ACK` and returns `false` for a duplicate.

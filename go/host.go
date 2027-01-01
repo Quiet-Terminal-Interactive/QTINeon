@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,197 +14,171 @@ import (
 
 var hostLogger = slog.Default().With("component", "host")
 
-type hostState uint8
+// GamePacketHandler receives a game packet (type >= 0x10): its type, the sender's client ID, the payload, and the sender's sequence number (pass it to AcknowledgePacket when the sender used SendReliablePacket).
+type GamePacketHandler func(packetType, sender uint8, payload []byte, sequence uint16)
 
-const (
-	hostCreated hostState = iota
-	hostStarting
-	hostRunning
-	hostStopping
-	hostStopped
-	hostFailed
-)
+type hostClient struct {
+	name  string
+	token uint64
+}
 
-type disconnectedClient struct {
+type reservedClient struct {
 	name           string
 	token          uint64
 	disconnectedAt time.Time
 }
 
-// randomUint64 generates a cryptographically random 64-bit value, used for session and reconnect tokens.
-func randomUint64() (uint64, error) {
+// newToken returns a cryptographically random, non-zero 64-bit token.
+func newToken() uint64 {
 	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return 0, err
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(fmt.Sprintf("crypto/rand failed: %v", err))
+		}
+		if t := binary.LittleEndian.Uint64(b[:]); t != 0 {
+			return t
+		}
 	}
-	return binary.LittleEndian.Uint64(b[:]), nil
 }
 
 // NeonHost is a session host for the Neon multiplayer protocol.
 //
-// Registers a session with a NeonRelay, accepts client connections, manages session state, and reliably delivers SessionConfig to each connecting client.
-// The host always occupies client ID 1; player IDs start at 2.
+// The host registers a session with the relay, admits clients (assigning client IDs and reconnect tokens), delivers SESSION_CONFIG reliably, answers pings, and hands game packets to the application. Its behaviour is the same in every QTI Neon implementation; see ARCHITECTURE.md.
 //
 //	host, err := qtineon.NewHost(42, "relay.example.com:7777", qtineon.DefaultConfig())
-//	host.SetClientConnectCallback(func(cid uint8, name string, sid int32) { ... })
+//	host.SetClientConnectCallback(func(id uint8, name string, sid int32) { ... })
+//	host.SetUnhandledPacketCallback(func(t, from uint8, payload []byte, seq uint16) { ... })
 //	go host.StartAndRun()
-//	// … later …
-//	host.Stop()
+//
+// Callbacks run on the goroutine running StartAndRun.
 type NeonHost struct {
+	lifecycle
 	config     *NeonConfig
 	sessionID  int32
 	relayAddr  net.UDPAddr
+	relayHost  string
 	socket     *neonSocket
-	ackMachine *ackStateMachine
+	configAcks *ackTracker
+	reliable   *ackTracker
+	duplicates *duplicateFilter
 
-	nextClientID atomic.Uint32
 	nextSequence atomic.Uint32
+	lastPing     time.Time
 
-	stateMu sync.Mutex
-	state   hostState
-
-	clientsMu           sync.Mutex
-	connectedClients    map[uint8]string
-	connectedNames      map[string]uint8
-	clientTokens        map[uint8]uint64
-	disconnectedClients map[uint8]*disconnectedClient
-	seqToClient         map[uint16]uint8
+	clientsMu sync.Mutex
+	connected map[uint8]hostClient
+	reserved  map[uint8]reservedClient
 
 	mu                       sync.Mutex
 	clientConnectCallback    func(clientID uint8, name string, sessionID int32)
 	clientDenyCallback       func(name, reason string)
 	clientDisconnectCallback func(clientID uint8)
 	pingReceivedCallback     func(clientID uint8)
-	unhandledPacketCallback  func(packetType, sender uint8, payload []byte)
+	unhandledPacketCallback  GamePacketHandler
+	deliveryFailedCallback   func(sequence uint16)
 	gamePacketRegistry       *GamePacketRegistry
 }
 
-// NewHost creates a host for sessionID that will register with relayAddress ("host:port").
+// NewHost creates a host for sessionID (which must be positive) that will register with relayAddress ("host:port"). A nil config uses DefaultConfig.
 func NewHost(sessionID int32, relayAddress string, config *NeonConfig) (*NeonHost, error) {
+	if sessionID <= 0 {
+		return nil, fmt.Errorf("sessionID must be 1-2147483647, got %d", sessionID)
+	}
 	if config == nil {
 		config = DefaultConfig()
 	}
-	if err := config.validate(); err != nil {
+	if err := config.Validate(); err != nil {
 		return nil, err
 	}
 	relayAddr, err := parseAddress(relayAddress)
 	if err != nil {
 		return nil, err
 	}
+	relayHost, _, _ := splitAddress(relayAddress)
 	socket, err := newNeonSocket(&net.UDPAddr{}, config)
 	if err != nil {
 		return nil, err
 	}
-
-	h := &NeonHost{
-		config:              config,
-		sessionID:           sessionID,
-		relayAddr:           relayAddr,
-		socket:              socket,
-		ackMachine:          newAckStateMachine(config.HostAckTimeoutMs, config.HostMaxAckRetries),
-		connectedClients:    make(map[uint8]string),
-		connectedNames:      make(map[string]uint8),
-		clientTokens:        make(map[uint8]uint64),
-		disconnectedClients: make(map[uint8]*disconnectedClient),
-		seqToClient:         make(map[uint16]uint8),
-		state:               hostCreated,
-	}
-	h.nextClientID.Store(2)
-	return h, nil
+	socket.setExpectedPeer(&relayAddr)
+	return &NeonHost{
+		config:     config,
+		sessionID:  sessionID,
+		relayAddr:  relayAddr,
+		relayHost:  relayHost,
+		socket:     socket,
+		configAcks: newAckTracker(config.HostAckTimeoutMs, config.HostMaxAckRetries),
+		reliable:   newAckTracker(config.ReliablePacketTimeoutMs, config.ReliablePacketMaxRetries),
+		duplicates: newDuplicateFilter(),
+		connected:  make(map[uint8]hostClient),
+		reserved:   make(map[uint8]reservedClient),
+	}, nil
 }
 
-// SetClientConnectCallback sets a callback fired when a client joins or rejoins, with (clientID, playerName, sessionID).
+// SetClientConnectCallback sets the callback fired with (clientID, name, sessionID) when a client joins or rejoins.
 func (h *NeonHost) SetClientConnectCallback(callback func(clientID uint8, name string, sessionID int32)) {
 	h.mu.Lock()
 	h.clientConnectCallback = callback
 	h.mu.Unlock()
 }
 
-// SetClientDenyCallback sets a callback fired when a connection request is denied, with (playerName, reason).
+// SetClientDenyCallback sets the callback fired with (name, reason) when the host denies a connection or reconnection by a known name.
 func (h *NeonHost) SetClientDenyCallback(callback func(name, reason string)) {
 	h.mu.Lock()
 	h.clientDenyCallback = callback
 	h.mu.Unlock()
 }
 
-// SetClientDisconnectCallback sets a callback fired when a client disconnects, with the disconnecting clientID.
+// SetClientDisconnectCallback sets the callback fired with the client ID when a client disconnects or the relay evicts it.
 func (h *NeonHost) SetClientDisconnectCallback(callback func(clientID uint8)) {
 	h.mu.Lock()
 	h.clientDisconnectCallback = callback
 	h.mu.Unlock()
 }
 
-// SetPingReceivedCallback sets a callback fired when a PING is received, with the sender's clientID.
+// SetPingReceivedCallback sets the callback fired with the sender's client ID for every PING received from a client.
 func (h *NeonHost) SetPingReceivedCallback(callback func(clientID uint8)) {
 	h.mu.Lock()
 	h.pingReceivedCallback = callback
 	h.mu.Unlock()
 }
 
-// SetUnhandledPacketCallback sets a callback fired for game-specific packets, with (packetType, senderClientID, payload).
-func (h *NeonHost) SetUnhandledPacketCallback(callback func(packetType, sender uint8, payload []byte)) {
+// SetUnhandledPacketCallback sets the callback fired for every game packet (type >= 0x10).
+func (h *NeonHost) SetUnhandledPacketCallback(callback GamePacketHandler) {
 	h.mu.Lock()
 	h.unhandledPacketCallback = callback
 	h.mu.Unlock()
 }
 
-// SetGamePacketRegistry sets the registry of game packet types advertised to connecting clients.
-//
-// When not set, an empty PacketTypeRegistry is sent.
+// SetDeliveryFailedCallback sets the callback fired with the sequence number of a reliable packet that was never acknowledged.
+func (h *NeonHost) SetDeliveryFailedCallback(callback func(sequence uint16)) {
+	h.mu.Lock()
+	h.deliveryFailedCallback = callback
+	h.mu.Unlock()
+}
+
+// SetGamePacketRegistry sets the game packet types advertised to clients. Without one, an empty registry is sent.
 func (h *NeonHost) SetGamePacketRegistry(registry *GamePacketRegistry) {
 	h.mu.Lock()
 	h.gamePacketRegistry = registry
 	h.mu.Unlock()
 }
 
-// Start registers with the relay without entering the processing loop.
-//
-// Blocks until the relay acknowledges the registration or the connection timeout elapses.
-// Call StartAndRun for typical use.
+// Start registers the session with the relay without running the loop. Use StartAndRun instead for typical use.
 func (h *NeonHost) Start() error {
-	h.stateMu.Lock()
-	if h.state != hostCreated {
-		state := h.state
-		h.stateMu.Unlock()
-		return fmt.Errorf("cannot start from state: %v", state)
-	}
-	h.state = hostStarting
-	h.stateMu.Unlock()
-
-	if err := h.doStart(); err != nil {
-		h.stateMu.Lock()
-		h.state = hostFailed
-		h.stateMu.Unlock()
-		return err
-	}
-	h.stateMu.Lock()
-	h.state = hostRunning
-	h.stateMu.Unlock()
-	return nil
+	return h.start(h.doStart)
 }
 
 func (h *NeonHost) doStart() error {
+	timeout := time.Duration(h.config.ClientConnectionTimeoutMs) * time.Millisecond
 	if h.config.IsDTLSEnabled() {
-		timeout := time.Duration(h.config.ClientConnectionTimeoutMs) * time.Millisecond
-		if err := h.socket.performClientHandshake(h.config.DTLS, h.relayAddr, timeout); err != nil {
+		if err := h.socket.performClientHandshake(h.config.DTLS, h.relayAddr, h.relayHost, timeout); err != nil {
 			return err
 		}
 	}
-
-	hostToken, err := randomUint64()
-	if err != nil {
+	if err := h.socket.sendPacket(NewNeonPacket(HostRegisterType, h.nextSeq(), 1, 0,
+		HostRegister{SessionID: h.sessionID, HostToken: newToken()}), h.relayAddr); err != nil {
 		return err
 	}
-	h.clientTokens[1] = hostToken
-
-	if err := h.socket.sendPacket(
-		NewNeonPacket(HostRegisterType, h.nextSeq(), 1, 0, HostRegister{SessionID: h.sessionID, HostToken: hostToken}),
-		h.relayAddr,
-	); err != nil {
-		return err
-	}
-
-	timeout := time.Duration(h.config.ClientConnectionTimeoutMs) * time.Millisecond
 	deadline := time.Now().Add(timeout)
 	for {
 		remaining := time.Until(deadline)
@@ -212,85 +187,69 @@ func (h *NeonHost) doStart() error {
 		}
 		packet, _, ok := h.socket.receivePacketTimeout(remaining)
 		if !ok {
-			return fmt.Errorf("no response from relay during registration")
+			continue
 		}
-		if accept, ok := packet.Payload.(ConnectAccept); ok && accept.ClientID == 1 {
-			hostLogger.Info("registered with relay", "sessionID", h.sessionID)
-			return nil
-		}
-	}
-}
-
-// Stop sends a disconnect notice, drains pending ACKs, and closes the socket.
-func (h *NeonHost) Stop() error {
-	h.stateMu.Lock()
-	if h.state != hostRunning {
-		state := h.state
-		h.stateMu.Unlock()
-		return fmt.Errorf("cannot stop from state: %v", state)
-	}
-	h.state = hostStopping
-	h.stateMu.Unlock()
-
-	h.doStop()
-
-	h.stateMu.Lock()
-	h.state = hostStopped
-	h.stateMu.Unlock()
-	return nil
-}
-
-func (h *NeonHost) doStop() {
-	_ = h.socket.sendPacket(
-		NewNeonPacket(DisconnectNoticeType, h.nextSeq(), 1, 0, DisconnectNotice{}),
-		h.relayAddr,
-	)
-
-	deadline := time.Now().Add(time.Duration(h.config.HostGracefulShutdownTimeoutMs) * time.Millisecond)
-	for h.ackMachine.hasPending() && time.Now().Before(deadline) {
-		result := h.ackMachine.process()
-		for _, seq := range result.needsRetry {
-			if pkt, ok := h.ackMachine.markResent(seq); ok {
-				_ = h.socket.sendPacket(pkt, h.relayAddr)
+		switch p := packet.Payload.(type) {
+		case ConnectAccept:
+			if p.ClientID == 1 && p.SessionID == h.sessionID {
+				hostLogger.Info("Registered with relay", "sessionId", h.sessionID)
+				h.lastPing = time.Now()
+				return nil
 			}
+		case ConnectDeny:
+			return fmt.Errorf("registration denied: %s", p.Reason)
 		}
-		for _, seq := range result.failed {
-			h.ackMachine.acknowledge(seq)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
-
-	_ = h.socket.close()
 }
 
-// StartAndRun registers with the relay and blocks in the processing loop until Stop is called.
-//
-//	go host.StartAndRun()
+// Stop waits up to HostGracefulShutdownTimeoutMs for SESSION_CONFIG ACKs, sends DISCONNECT_NOTICE and closes the socket.
+func (h *NeonHost) Stop() error {
+	return h.stop(func() error {
+		deadline := time.Now().Add(time.Duration(h.config.HostGracefulShutdownTimeoutMs) * time.Millisecond)
+		for h.configAcks.hasPending() && time.Now().Before(deadline) {
+			h.processPackets()
+			h.retransmit(time.Now())
+			time.Sleep(10 * time.Millisecond)
+		}
+		_ = h.socket.sendPacket(NewNeonPacket(DisconnectNoticeType, h.nextSeq(), 1, 0, DisconnectNotice{}), h.relayAddr)
+		return h.socket.close()
+	})
+}
+
+// Close stops the host if it is running, otherwise just closes its socket.
+func (h *NeonHost) Close() error {
+	if h.running() {
+		return h.Stop()
+	}
+	return h.socket.close()
+}
+
+// StartAndRun registers with the relay and runs the host loop until Stop is called.
 func (h *NeonHost) StartAndRun() error {
 	if err := h.Start(); err != nil {
 		return err
 	}
-	h.run()
+	sleep := time.Duration(h.config.HostProcessingLoopSleepMs) * time.Millisecond
+	for h.running() {
+		safely(hostLogger.Warn, func() {
+			h.processPackets()
+			h.tick(time.Now())
+		})
+		time.Sleep(sleep)
+	}
 	return nil
 }
 
-func (h *NeonHost) run() {
-	sleep := time.Duration(h.config.HostProcessingLoopSleepMs) * time.Millisecond
-	for h.IsRunning() {
-		h.processPackets()
-		h.checkPendingAcks()
-		time.Sleep(sleep)
-	}
-}
+// IsRunning reports whether the host is in the RUNNING state.
+func (h *NeonHost) IsRunning() bool { return h.running() }
 
-// IsRunning reports whether the host processing loop is active.
-func (h *NeonHost) IsRunning() bool {
-	h.stateMu.Lock()
-	defer h.stateMu.Unlock()
-	return h.state == hostRunning
-}
+// State returns the host's lifecycle state.
+func (h *NeonHost) State() State { return h.get() }
 
-// LocalAddress returns the local address the host's socket is bound to.
+// SessionID returns the session this host serves.
+func (h *NeonHost) SessionID() int32 { return h.sessionID }
+
+// LocalAddress returns the local address of the host's socket.
 func (h *NeonHost) LocalAddress() *net.UDPAddr {
 	return h.socket.localAddr()
 }
@@ -299,262 +258,303 @@ func (h *NeonHost) processPackets() {
 	for {
 		packet, _, ok := h.socket.receivePacket()
 		if !ok {
-			break
+			return
 		}
 		h.handlePacket(packet)
 	}
 }
 
-func (h *NeonHost) handlePacket(packet NeonPacket) {
-	header := packet.Header
-	switch payload := packet.Payload.(type) {
-	case ConnectRequest:
-		h.handleConnectRequest(payload, header)
-	case ReconnectRequest:
-		h.handleReconnectRequest(payload)
-	case Ping:
-		h.handlePing(payload, header)
-	case Ack:
-		h.handleAck(payload)
-	case DisconnectNotice:
-		h.handleDisconnect(header)
-	default:
-		h.dispatchToGame(header, packet.Payload)
+func (h *NeonHost) tick(now time.Time) {
+	h.retransmit(now)
+	h.expireReservations(now)
+	if now.Sub(h.lastPing) >= time.Duration(h.config.HostPingIntervalMs)*time.Millisecond {
+		h.lastPing = now
+		_ = h.socket.sendPacket(NewNeonPacket(PingType, h.nextSeq(), 1, 0, Ping{Timestamp: uint64(time.Now().UnixMilli())}), h.relayAddr)
 	}
 }
 
-func (h *NeonHost) handleConnectRequest(req ConnectRequest, header PacketHeader) {
+func (h *NeonHost) handlePacket(packet NeonPacket) {
+	header := packet.Header
+	switch p := packet.Payload.(type) {
+	case ConnectRequest:
+		h.handleConnectRequest(p)
+	case ReconnectRequest:
+		h.handleReconnectRequest(p)
+	case Ping:
+		h.handlePing(p, header.ClientID)
+	case Ack:
+		for _, seq := range p.Sequences {
+			h.configAcks.acknowledge(seq)
+			h.reliable.acknowledge(seq)
+		}
+	case DisconnectNotice:
+		h.handleDisconnect(header.ClientID)
+	case GamePacket:
+		h.mu.Lock()
+		cb := h.unhandledPacketCallback
+		h.mu.Unlock()
+		if cb != nil {
+			cb(header.PacketType, header.ClientID, p.RawPayload, header.Sequence)
+		}
+	}
+}
+
+func (h *NeonHost) handleConnectRequest(req ConnectRequest) {
+	name := req.Name
 	h.clientsMu.Lock()
-	if len(h.connectedClients) >= h.config.MaxClientsPerSession {
+	reason := ""
+	switch {
+	case !IsValidName(name):
+		reason = "Invalid name"
+	case len(h.connected) >= h.config.MaxClientsPerSession:
+		reason = "Session full"
+	case h.nameInUse(name):
+		reason = "Name taken"
+	}
+	var id uint8
+	if reason == "" {
+		id = h.lowestFreeID()
+		if id == 0 {
+			reason = "Session full"
+		}
+	}
+	if reason != "" {
 		h.clientsMu.Unlock()
-		h.sendDeny(req.Name, "Session full")
+		h.deny(name, reason, 0)
 		return
 	}
-	if _, taken := h.connectedNames[req.Name]; taken {
-		h.clientsMu.Unlock()
-		h.sendDeny(req.Name, "Name taken")
-		return
-	}
-
-	cid32 := h.nextClientID.Add(1) - 1
-	if cid32 == 0 || cid32 == 1 || cid32 > 254 {
-		h.clientsMu.Unlock()
-		h.sendDeny(req.Name, "Server full")
-		return
-	}
-	cid := uint8(cid32)
-
-	token, err := randomUint64()
-	if err != nil {
-		h.clientsMu.Unlock()
-		h.sendDeny(req.Name, "Internal error")
-		return
-	}
-	h.connectedClients[cid] = req.Name
-	h.connectedNames[req.Name] = cid
-	h.clientTokens[cid] = token
+	token := newToken()
+	h.connected[id] = hostClient{name: name, token: token}
 	h.clientsMu.Unlock()
-
-	_ = h.socket.sendPacket(
-		NewNeonPacket(ConnectAcceptType, h.nextSeq(), 1, 0, ConnectAccept{ClientID: cid, SessionID: h.sessionID, Token: token}),
-		h.relayAddr,
-	)
-
-	h.mu.Lock()
-	connectCallback := h.clientConnectCallback
-	h.mu.Unlock()
-	if connectCallback != nil {
-		connectCallback(cid, req.Name, h.sessionID)
-	}
-
-	cfgSeq := h.nextSeq()
-	cfgPacket := NewNeonPacket(
-		SessionConfigType, cfgSeq, 1, cid,
-		SessionConfig{Version: VERSION, TickRate: h.config.HostSessionTickRate, MaxPacketSize: h.config.HostSessionMaxPacketSize},
-	)
-	_ = h.socket.sendPacket(cfgPacket, h.relayAddr)
-	h.ackMachine.track(cfgSeq, cfgPacket)
-	h.clientsMu.Lock()
-	h.seqToClient[cfgSeq] = cid
-	h.clientsMu.Unlock()
-
-	h.mu.Lock()
-	registryHolder := h.gamePacketRegistry
-	h.mu.Unlock()
-	registry := PacketTypeRegistry{}
-	if registryHolder != nil && !registryHolder.IsEmpty() {
-		registry = registryHolder.BuildRegistry()
-	}
-	_ = h.socket.sendPacket(
-		NewNeonPacket(PacketTypeRegistryType, h.nextSeq(), 1, cid, registry),
-		h.relayAddr,
-	)
-	hostLogger.Info("client connected", "clientID", cid, "name", req.Name, "sessionID", h.sessionID)
+	h.duplicates.forget(id)
+	h.admit(id, name, token)
+	hostLogger.Info("Client connected", "clientId", id, "name", name, "sessionId", h.sessionID)
 }
 
 func (h *NeonHost) handleReconnectRequest(req ReconnectRequest) {
-	prevID := req.PreviousClientID
-
+	id := req.PreviousClientID
 	h.clientsMu.Lock()
-	dc, ok := h.disconnectedClients[prevID]
+	current, isConnected := h.connected[id]
+	held, isReserved := h.reserved[id]
+	knownName := ""
+	var expected uint64
+	if isConnected {
+		knownName, expected = current.name, current.token
+	} else if isReserved {
+		knownName, expected = held.name, held.token
+	}
+	if req.SessionID != h.sessionID || (!isConnected && !isReserved) || expected != req.Token {
+		h.clientsMu.Unlock()
+		h.deny(knownName, "Reconnect denied", id)
+		return
+	}
+	if !isConnected && time.Since(held.disconnectedAt) > time.Duration(h.config.HostSessionTokenTimeoutMs)*time.Millisecond {
+		delete(h.reserved, id)
+		h.clientsMu.Unlock()
+		h.deny(knownName, "Token expired", id)
+		return
+	}
+	token := newToken()
+	delete(h.reserved, id)
+	h.connected[id] = hostClient{name: knownName, token: token}
+	h.clientsMu.Unlock()
+	h.configAcks.forgetDestination(id)
+	h.admit(id, knownName, token)
+	hostLogger.Info("Client reconnected", "clientId", id, "name", knownName, "sessionId", h.sessionID)
+}
+
+// admit sends CONNECT_ACCEPT, SESSION_CONFIG and PACKET_TYPE_REGISTRY, then fires the connect callback.
+func (h *NeonHost) admit(id uint8, name string, token uint64) {
+	_ = h.socket.sendPacket(NewNeonPacket(ConnectAcceptType, h.nextSeq(), 1, 0,
+		ConnectAccept{ClientID: id, SessionID: h.sessionID, Token: token}), h.relayAddr)
+	cfg := NewNeonPacket(SessionConfigType, h.nextSeq(), 1, id, SessionConfig{
+		Version:       VERSION,
+		TickRate:      h.config.HostSessionTickRate,
+		MaxPacketSize: h.config.HostSessionMaxPacketSize,
+	})
+	_ = h.socket.sendPacket(cfg, h.relayAddr)
+	h.configAcks.track(cfg, time.Now())
+	h.mu.Lock()
+	registry := h.gamePacketRegistry
+	cb := h.clientConnectCallback
+	h.mu.Unlock()
+	types := PacketTypeRegistry{Entries: []PacketTypeEntry{}}
+	if registry != nil {
+		types = registry.BuildRegistry()
+	}
+	_ = h.socket.sendPacket(NewNeonPacket(PacketTypeRegistryType, h.nextSeq(), 1, id, types), h.relayAddr)
+	if cb != nil {
+		cb(id, name, h.sessionID)
+	}
+}
+
+func (h *NeonHost) handlePing(ping Ping, sender uint8) {
+	if sender == 0 {
+		return
+	}
+	_ = h.socket.sendPacket(NewNeonPacket(PongType, h.nextSeq(), 1, sender, Pong{OriginalTimestamp: ping.Timestamp}), h.relayAddr)
+	h.mu.Lock()
+	cb := h.pingReceivedCallback
+	h.mu.Unlock()
+	if cb != nil {
+		cb(sender)
+	}
+}
+
+func (h *NeonHost) handleDisconnect(id uint8) {
+	h.clientsMu.Lock()
+	client, ok := h.connected[id]
 	if !ok {
 		h.clientsMu.Unlock()
-		h.sendDeny("", "Reconnect denied")
 		return
 	}
-	if dc.token != req.Token {
-		h.clientsMu.Unlock()
-		h.sendDeny(dc.name, "Reconnect denied")
-		return
+	delete(h.connected, id)
+	h.reserved[id] = reservedClient{name: client.name, token: client.token, disconnectedAt: time.Now()}
+	h.clientsMu.Unlock()
+	h.configAcks.forgetDestination(id)
+	h.reliable.forgetDestination(id)
+	h.mu.Lock()
+	cb := h.clientDisconnectCallback
+	h.mu.Unlock()
+	if cb != nil {
+		cb(id)
 	}
-	if time.Since(dc.disconnectedAt) > time.Duration(h.config.HostSessionTokenTimeoutMs)*time.Millisecond {
-		delete(h.disconnectedClients, prevID)
-		h.clientsMu.Unlock()
-		h.sendDeny(dc.name, "Token expired")
-		return
-	}
+	hostLogger.Info("Client disconnected", "clientId", id, "name", client.name, "sessionId", h.sessionID)
+}
 
-	delete(h.disconnectedClients, prevID)
-	newToken, err := randomUint64()
+func (h *NeonHost) retransmit(now time.Time) {
+	resend, failed := h.configAcks.process(now)
+	for _, p := range resend {
+		_ = h.socket.sendPacket(p, h.relayAddr)
+	}
+	for _, seq := range failed {
+		hostLogger.Warn("SESSION_CONFIG was never acknowledged", "sequence", seq)
+	}
+	resend, failed = h.reliable.process(now)
+	for _, p := range resend {
+		_ = h.socket.sendPacket(p, h.relayAddr)
+	}
+	h.mu.Lock()
+	cb := h.deliveryFailedCallback
+	h.mu.Unlock()
+	for _, seq := range failed {
+		if cb != nil {
+			cb(seq)
+		}
+	}
+}
+
+func (h *NeonHost) expireReservations(now time.Time) {
+	timeout := time.Duration(h.config.HostSessionTokenTimeoutMs) * time.Millisecond
+	h.clientsMu.Lock()
+	defer h.clientsMu.Unlock()
+	for id, r := range h.reserved {
+		if now.Sub(r.disconnectedAt) > timeout {
+			delete(h.reserved, id)
+		}
+	}
+}
+
+// nameInUse must be called with clientsMu held.
+func (h *NeonHost) nameInUse(name string) bool {
+	for _, c := range h.connected {
+		if c.name == name {
+			return true
+		}
+	}
+	for _, r := range h.reserved {
+		if r.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// lowestFreeID must be called with clientsMu held.
+func (h *NeonHost) lowestFreeID() uint8 {
+	for id := 2; id <= 254; id++ {
+		_, c := h.connected[uint8(id)]
+		_, r := h.reserved[uint8(id)]
+		if !c && !r {
+			return uint8(id)
+		}
+	}
+	return 0
+}
+
+func (h *NeonHost) deny(name, reason string, destID uint8) {
+	_ = h.socket.sendPacket(NewNeonPacket(ConnectDenyType, h.nextSeq(), 1, destID, ConnectDeny{Reason: reason}), h.relayAddr)
+	h.mu.Lock()
+	cb := h.clientDenyCallback
+	h.mu.Unlock()
+	if cb != nil && name != "" {
+		cb(name, reason)
+	}
+}
+
+// SendPacket sends a game packet of packetType (0x10-0xFF) to destID (a client ID, or 0 to broadcast to every client). The payload must be at most HostSessionMaxPacketSize bytes. It returns the packet's sequence number.
+func (h *NeonHost) SendPacket(payload []byte, packetType uint8, destID uint8) (uint16, error) {
+	packet, err := h.buildGamePacket(payload, packetType, destID)
 	if err != nil {
-		h.clientsMu.Unlock()
-		h.sendDeny(dc.name, "Internal error")
-		return
+		return 0, err
 	}
-	h.connectedClients[prevID] = dc.name
-	h.connectedNames[dc.name] = prevID
-	h.clientTokens[prevID] = newToken
-	name := dc.name
-	h.clientsMu.Unlock()
-
-	_ = h.socket.sendPacket(
-		NewNeonPacket(ConnectAcceptType, h.nextSeq(), 1, 0, ConnectAccept{ClientID: prevID, SessionID: h.sessionID, Token: newToken}),
-		h.relayAddr,
-	)
-	h.mu.Lock()
-	connectCallback := h.clientConnectCallback
-	h.mu.Unlock()
-	if connectCallback != nil {
-		connectCallback(prevID, name, h.sessionID)
-	}
-	hostLogger.Info("client reconnected", "clientID", prevID, "name", name, "sessionID", h.sessionID)
+	return packet.Header.Sequence, h.socket.sendPacket(packet, h.relayAddr)
 }
 
-func (h *NeonHost) handlePing(ping Ping, header PacketHeader) {
-	_ = h.socket.sendPacket(
-		NewNeonPacket(PongType, h.nextSeq(), 1, header.ClientID, Pong{OriginalTimestamp: ping.Timestamp}),
-		h.relayAddr,
-	)
-	h.mu.Lock()
-	pingCallback := h.pingReceivedCallback
-	h.mu.Unlock()
-	if pingCallback != nil {
-		pingCallback(header.ClientID)
+// SendReliablePacket sends a game packet to one client (2-254) and resends it until that client acknowledges it with AcknowledgePacket. If it is never acknowledged, the delivery failed callback fires. It returns the packet's sequence number.
+func (h *NeonHost) SendReliablePacket(payload []byte, packetType uint8, destID uint8) (uint16, error) {
+	if destID < 2 || destID > 254 {
+		return 0, fmt.Errorf("reliable packets need a single client destination (2-254), got %d", destID)
 	}
+	packet, err := h.buildGamePacket(payload, packetType, destID)
+	if err != nil {
+		return 0, err
+	}
+	if err := h.socket.sendPacket(packet, h.relayAddr); err != nil {
+		return 0, err
+	}
+	h.reliable.track(packet, time.Now())
+	return packet.Header.Sequence, nil
 }
 
-func (h *NeonHost) handleAck(ack Ack) {
+// AcknowledgePacket acknowledges a packet received from senderID, so a sender using SendReliablePacket stops resending it. It reports true the first time this packet is acknowledged and false for a duplicate.
+func (h *NeonHost) AcknowledgePacket(senderID uint8, sequence uint16) (bool, error) {
+	err := h.socket.sendPacket(NewNeonPacket(AckType, h.nextSeq(), 1, senderID, Ack{Sequences: []uint16{sequence}}), h.relayAddr)
+	return h.duplicates.firstTime(senderID, sequence), err
+}
+
+func (h *NeonHost) buildGamePacket(payload []byte, packetType, destID uint8) (NeonPacket, error) {
+	if packetType < 0x10 {
+		return NeonPacket{}, fmt.Errorf("game packet types must be 0x10-0xFF")
+	}
+	if destID == 1 || destID == 255 {
+		return NeonPacket{}, fmt.Errorf("invalid destination: %d", destID)
+	}
+	if len(payload) > int(h.config.HostSessionMaxPacketSize) {
+		return NeonPacket{}, fmt.Errorf("payload of %d bytes exceeds maxPacketSize %d", len(payload), h.config.HostSessionMaxPacketSize)
+	}
+	data := append([]byte(nil), payload...)
+	return NeonPacket{Header: NewPacketHeader(packetType, h.nextSeq(), 1, destID), Payload: GamePacket{RawPayload: data}}, nil
+}
+
+// ClientInfo is one connected client, as returned by ConnectedClients.
+type ClientInfo struct {
+	ID   uint8
+	Name string
+}
+
+// ConnectedClients returns a snapshot of connected clients ordered by ID.
+func (h *NeonHost) ConnectedClients() []ClientInfo {
 	h.clientsMu.Lock()
 	defer h.clientsMu.Unlock()
-	for _, seq := range ack.Sequences {
-		h.ackMachine.acknowledge(seq)
-		delete(h.seqToClient, seq)
+	out := make([]ClientInfo, 0, len(h.connected))
+	for id, c := range h.connected {
+		out = append(out, ClientInfo{ID: id, Name: c.name})
 	}
-}
-
-func (h *NeonHost) handleDisconnect(header PacketHeader) {
-	cid := header.ClientID
-	h.clientsMu.Lock()
-	name, ok := h.connectedClients[cid]
-	if !ok {
-		h.clientsMu.Unlock()
-		return
-	}
-	delete(h.connectedClients, cid)
-	delete(h.connectedNames, name)
-	token := h.clientTokens[cid]
-	h.disconnectedClients[cid] = &disconnectedClient{name: name, token: token, disconnectedAt: time.Now()}
-	for seq, c := range h.seqToClient {
-		if c == cid {
-			delete(h.seqToClient, seq)
-		}
-	}
-	h.clientsMu.Unlock()
-
-	h.mu.Lock()
-	disconnectCallback := h.clientDisconnectCallback
-	h.mu.Unlock()
-	if disconnectCallback != nil {
-		disconnectCallback(cid)
-	}
-	hostLogger.Info("client disconnected", "clientID", cid, "name", name, "sessionID", h.sessionID)
-}
-
-func (h *NeonHost) dispatchToGame(header PacketHeader, payload Payload) {
-	h.mu.Lock()
-	callback := h.unhandledPacketCallback
-	h.mu.Unlock()
-	if callback == nil {
-		return
-	}
-	var raw []byte
-	if gp, ok := payload.(GamePacket); ok {
-		raw = gp.RawPayload
-	}
-	callback(header.PacketType, header.ClientID, raw)
-}
-
-func (h *NeonHost) checkPendingAcks() {
-	result := h.ackMachine.process()
-	for _, seq := range result.needsRetry {
-		if pkt, ok := h.ackMachine.markResent(seq); ok {
-			_ = h.socket.sendPacket(pkt, h.relayAddr)
-		}
-	}
-	for _, seq := range result.failed {
-		hostLogger.Warn("ACK permanently failed", "sequence", seq)
-		h.ackMachine.acknowledge(seq)
-		h.clientsMu.Lock()
-		delete(h.seqToClient, seq)
-		h.clientsMu.Unlock()
-	}
-}
-
-func (h *NeonHost) sendDeny(name, reason string) {
-	if name != "" {
-		h.mu.Lock()
-		denyCallback := h.clientDenyCallback
-		h.mu.Unlock()
-		if denyCallback != nil {
-			denyCallback(name, reason)
-		}
-	}
-	_ = h.socket.sendPacket(
-		NewNeonPacket(ConnectDenyType, h.nextSeq(), 1, 0, ConnectDeny{Reason: reason}),
-		h.relayAddr,
-	)
-}
-
-// SendPacket sends a game-specific payload through the relay.
-//
-// packetType must be >= 0x10. destID is the destination client ID, or 0 to broadcast to all peers.
-func (h *NeonHost) SendPacket(payload []byte, packetType uint8, destID uint8) error {
-	header := NewPacketHeader(packetType, h.nextSeq(), 1, destID)
-	return h.socket.sendPacket(NeonPacket{Header: header, Payload: GamePacket{RawPayload: payload}}, h.relayAddr)
-}
-
-// ConnectedClients returns a snapshot of {clientID: playerName} for all connected clients.
-func (h *NeonHost) ConnectedClients() map[uint8]string {
-	h.clientsMu.Lock()
-	defer h.clientsMu.Unlock()
-	out := make(map[uint8]string, len(h.connectedClients))
-	for k, v := range h.connectedClients {
-		out[k] = v
-	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
 func (h *NeonHost) nextSeq() uint16 {
-	v := h.nextSequence.Add(1) - 1
-	return uint16(v & 0xFFFF)
+	return uint16(h.nextSequence.Add(1) - 1)
 }

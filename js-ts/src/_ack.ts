@@ -1,62 +1,96 @@
 import { NeonPacket } from "./_protocol";
 
-interface AckEntry {
-  packet: NeonPacket;
-  sentAt: number;
+interface Entry {
+  readonly packet: NeonPacket;
+  readonly destinationId: number;
+  sentAtMs: number;
   retries: number;
 }
 
+/** What {@link AckTracker.process} decided. */
 export interface AckProcessResult {
-  needsRetry: number[];
-  failed: number[];
+  /** Packets to send again now. */
+  readonly resend: NeonPacket[];
+  /** Sequences that ran out of retries. */
+  readonly failed: number[];
 }
 
-export class AckStateMachine {
-  private pending = new Map<number, AckEntry>();
-  private readonly timeoutMs: number;
-  private readonly maxRetries: number;
+/**
+ * Tracks packets waiting for an ACK and decides when to resend them. A tracked packet is resent
+ * each time `timeoutMs` passes without an ACK; after `maxRetries` resends, the next timeout
+ * reports it as failed.
+ */
+export class AckTracker {
+  private readonly pending = new Map<number, Entry>();
 
-  constructor(ackTimeoutMs: number, maxRetries: number) {
-    this.timeoutMs = ackTimeoutMs;
-    this.maxRetries = maxRetries;
+  constructor(private readonly timeoutMs: number, private readonly maxRetries: number) { }
+
+  track(packet: NeonPacket, nowMs: number): void {
+    this.pending.set(packet.header.sequence, {
+      packet,
+      destinationId: packet.header.destinationId,
+      sentAtMs: nowMs,
+      retries: 0,
+    });
   }
 
-  track(sequence: number, packet: NeonPacket): void {
-    this.pending.set(sequence, { packet, sentAt: Date.now(), retries: 0 });
+  acknowledge(sequence: number): boolean {
+    return this.pending.delete(sequence & 0xffff);
   }
 
-  process(): AckProcessResult {
-    const now = Date.now();
-    const needsRetry: number[] = [];
+  forgetDestination(destinationId: number): void {
+    for (const [seq, e] of [...this.pending]) if (e.destinationId === destinationId) this.pending.delete(seq);
+  }
+
+  process(nowMs: number): AckProcessResult {
+    const resend: NeonPacket[] = [];
     const failed: number[] = [];
-    for (const [seq, entry] of this.pending) {
-      if (now - entry.sentAt >= this.timeoutMs) {
-        if (entry.retries >= this.maxRetries) {
-          failed.push(seq);
-        } else {
-          needsRetry.push(seq);
-        }
+    for (const [seq, e] of [...this.pending]) {
+      if (nowMs - e.sentAtMs < this.timeoutMs) continue;
+      if (e.retries >= this.maxRetries) {
+        failed.push(seq);
+        this.pending.delete(seq);
+      } else {
+        e.retries++;
+        e.sentAtMs = nowMs;
+        resend.push(e.packet);
       }
     }
-    return { needsRetry, failed };
-  }
-
-  markResent(sequence: number): NeonPacket | null {
-    const entry = this.pending.get(sequence);
-    if (!entry) return null;
-    this.pending.set(sequence, { packet: entry.packet, sentAt: Date.now(), retries: entry.retries + 1 });
-    return entry.packet;
-  }
-
-  acknowledge(sequence: number): void {
-    this.pending.delete(sequence);
-  }
-
-  getPacket(sequence: number): NeonPacket | null {
-    return this.pending.get(sequence)?.packet ?? null;
+    return { resend, failed };
   }
 
   get hasPending(): boolean {
     return this.pending.size > 0;
+  }
+
+  clear(): void {
+    this.pending.clear();
+  }
+}
+
+/** How many sequence numbers {@link DuplicateFilter} remembers per sender. */
+export const DUPLICATE_WINDOW = 1024;
+
+/** Remembers the last {@link DUPLICATE_WINDOW} acknowledged sequences of each sender. */
+export class DuplicateFilter {
+  private readonly windows = new Map<number, { seen: Set<number>; order: number[] }>();
+
+  /** Records (`senderId`, `sequence`); returns `true` the first time it is seen. */
+  firstTime(senderId: number, sequence: number): boolean {
+    const seq = sequence & 0xffff;
+    let w = this.windows.get(senderId);
+    if (!w) {
+      w = { seen: new Set(), order: [] };
+      this.windows.set(senderId, w);
+    }
+    if (w.seen.has(seq)) return false;
+    w.seen.add(seq);
+    w.order.push(seq);
+    if (w.order.length > DUPLICATE_WINDOW) w.seen.delete(w.order.shift()!);
+    return true;
+  }
+
+  forget(senderId: number): void {
+    this.windows.delete(senderId);
   }
 }

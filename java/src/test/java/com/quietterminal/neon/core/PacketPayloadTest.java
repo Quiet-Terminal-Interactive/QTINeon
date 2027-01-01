@@ -132,7 +132,7 @@ class PacketPayloadTest {
 
     @Test
     void packetTypeRegistryRejectsTooManyEntries() {
-        int count = PacketPayload.MAX_PACKET_COUNT + 1;
+        int count = PacketPayload.MAX_ENTRY_COUNT + 1;
         ByteBuffer buf = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN);
         buf.putShort((short) count);
         assertThrows(IllegalArgumentException.class,
@@ -199,7 +199,7 @@ class PacketPayloadTest {
 
     @Test
     void ackRejectsTooManySequences() {
-        int count = PacketPayload.MAX_PACKET_COUNT + 1;
+        int count = PacketPayload.MAX_ENTRY_COUNT + 1;
         ByteBuffer buf = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN);
         buf.putShort((short) count);
         assertThrows(IllegalArgumentException.class,
@@ -242,18 +242,36 @@ class PacketPayloadTest {
     }
 
     @Test
-    void sanitizeStringStripsControlChars() {
-        // DO NOT TOUCH UNLESS NECESSARY, FORMATTER CAN STRIP CONTROL CHARACTERS!
-        assertEquals("helloworld", PacketPayload.sanitizeString("helloworld"));
+    void isValidNameRules() {
+        assertTrue(PacketPayload.isValidName("player1"));
+        assertTrue(PacketPayload.isValidName("Zo\u00eb \uD83C\uDFAE"));
+        assertTrue(PacketPayload.isValidName("n".repeat(64)));
+        assertFalse(PacketPayload.isValidName(null));
+        assertFalse(PacketPayload.isValidName(""));
+        assertFalse(PacketPayload.isValidName("n".repeat(65)));
+        assertFalse(PacketPayload.isValidName("\u00e9".repeat(33)));
+        assertFalse(PacketPayload.isValidName(" lead"));
+        assertFalse(PacketPayload.isValidName("trail "));
+        assertFalse(PacketPayload.isValidName("tab\there"));
+        assertFalse(PacketPayload.isValidName("del\u007f"));
     }
 
     @Test
-    void sanitizeStringTrimsWhitespace() {
-        assertEquals("hi", PacketPayload.sanitizeString("  hi  "));
-    }
-
-    @Test
-    void sanitizeStringHandlesNull() {
-        assertEquals("", PacketPayload.sanitizeString(null));
+    void encodersRejectWhatDecodersReject() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new PacketPayload.ConnectRequest((byte) 1, "", 1, 0).toBytes());
+        assertThrows(IllegalArgumentException.class,
+                () -> new PacketPayload.ConnectRequest((byte) 1, "n".repeat(65), 1, 0).toBytes());
+        assertThrows(IllegalArgumentException.class, () -> new PacketPayload.ConnectDeny("").toBytes());
+        assertThrows(IllegalArgumentException.class,
+                () -> new PacketPayload.ConnectDeny("r".repeat(257)).toBytes());
+        assertThrows(IllegalArgumentException.class, () -> new PacketPayload.PacketTypeRegistry(List.of(
+                new PacketPayload.PacketTypeEntry((byte) 0x10, "n".repeat(65), ""))).toBytes());
+        assertThrows(IllegalArgumentException.class, () -> new PacketPayload.PacketTypeRegistry(List.of(
+                new PacketPayload.PacketTypeEntry((byte) 0x10, "", "d".repeat(256)))).toBytes());
+        assertThrows(IllegalArgumentException.class,
+                () -> new PacketPayload.Ack(java.util.Collections.nCopies(101, (short) 1)).toBytes());
+        assertThrows(IllegalArgumentException.class,
+                () -> new PacketPayload.ConnectDeny("\uD800").toBytes());
     }
 }

@@ -14,5 +14,6 @@ public interface Transport {
 
     boolean isClosed();
 
-    record ReceivedData(byte[] data, SocketAddress source) {}
+    record ReceivedData(byte[] data, SocketAddress source) {
+    }
 }

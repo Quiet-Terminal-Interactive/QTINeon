@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>run_tests | qti-neon</title>
+<style>
+:root {
+    --bg: #f2f4f8;
+    --bg2: #fff;
+    --border: #e0e0e0;
+    --text: #222;
+    --text-aside: #6e6e6e;
+    --link: #1f70c2;
+    --kw: #056bd6;
+    --type: #9f5f30;
+    --fn: #be3989;
+    --param: #4760ec;
+    --sig-bg: #f9f9fb;
+}
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--text);
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    min-height: 100vh;
+}
+
+header {
+    background: var(--bg2);
+    border-bottom: 1px solid var(--border);
+    padding: 0 24px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    position: sticky;
+    top: 0;
+    z-index: 10;
+}
+
+header .title {
+    font-weight: 700;
+    font-size: 15px;
+    color: var(--text);
+    text-decoration: none;
+}
+
+header .breadcrumb {
+    font-size: 13px;
+    color: var(--text-aside);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+header .breadcrumb a { color: var(--link); text-decoration: none; }
+header .breadcrumb a:hover { text-decoration: underline; }
+header .breadcrumb .sep { color: var(--text-aside); }
+
+.layout {
+    display: flex;
+    flex: 1;
+    max-width: 1200px;
+    margin: 0 auto;
+    width: 100%;
+    padding: 0 16px;
+    gap: 0;
+}
+
+nav#sidebar {
+    width: 220px;
+    min-width: 220px;
+    padding: 20px 0 40px;
+    position: sticky;
+    top: 44px;
+    height: calc(100vh - 44px);
+    overflow-y: auto;
+    flex-shrink: 0;
+}
+
+nav#sidebar .nav-section {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+    color: var(--text-aside);
+    padding: 16px 8px 4px;
+}
+
+nav#sidebar a {
+    display: block;
+    padding: 3px 8px;
+    color: var(--text);
+    text-decoration: none;
+    font-size: 13px;
+    border-radius: 3px;
+}
+
+nav#sidebar a:hover { background: var(--border); }
+nav#sidebar a.active { background: #dbe8f6; color: var(--link); font-weight: 600; }
+
+main {
+    flex: 1;
+    min-width: 0;
+    padding: 24px 0 80px 32px;
+}
+
+.index-header {
+    margin-bottom: 24px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+}
+
+.index-header h1 { font-size: 22px; font-weight: 700; }
+.index-header p { color: var(--text-aside); margin-top: 4px; font-size: 13px; }
+
+.class-index-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+}
+
+.class-index-table th {
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--text-aside);
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--border);
+}
+
+.class-index-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid #f0f0f0;
+    vertical-align: top;
+}
+
+.class-index-table tr:last-child td { border-bottom: none; }
+.class-index-table .class-link { font-weight: 600; color: var(--link); text-decoration: none; }
+.class-index-table .class-link:hover { text-decoration: underline; }
+.class-index-table .extends-col { color: var(--text-aside); font-family: monospace; font-size: 12px; }
+.class-index-table .doc-col { color: var(--text-aside); }
+
+.page-title {
+    margin-bottom: 20px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+}
+
+.page-title h1 {
+    font-size: 22px;
+    font-weight: 700;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.page-title .file-tag {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-aside);
+    font-family: monospace;
+}
+
+.page-title .extends-line {
+    font-size: 13px;
+    color: var(--text-aside);
+    margin-top: 4px;
+    font-family: monospace;
+}
+
+.page-title .extends-line .ext-name { color: var(--link); }
+
+.page-doc { font-size: 14px; margin-top: 12px; }
+
+.index-panel {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    margin-bottom: 24px;
+    overflow: hidden;
+}
+
+.index-panel summary {
+    padding: 10px 14px;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13px;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    user-select: none;
+}
+
+.index-panel summary::-webkit-details-marker { display: none; }
+.index-panel summary::before { content: "▸"; font-size: 10px; color: var(--text-aside); }
+details[open] .index-panel summary::before { content: "▾"; }
+details[open] .index-panel summary { border-bottom: 1px solid var(--border); }
+
+.index-panel .index-body {
+    padding: 10px 14px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 2px 16px;
+}
+
+.index-panel .index-section-label {
+    grid-column: 1 / -1;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--text-aside);
+    padding: 8px 0 2px;
+}
+
+.index-panel a {
+    font-size: 13px;
+    color: var(--link);
+    text-decoration: none;
+    padding: 1px 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.index-panel a:hover { text-decoration: underline; }
+
+.section {
+    margin-top: 32px;
+}
+
+.section > h2 {
+    font-size: 16px;
+    font-weight: 700;
+    margin-bottom: 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+}
+
+.member-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.member-table th {
+    text-align: left;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--text-aside);
+    padding: 6px 12px;
+    background: var(--sig-bg);
+    border-bottom: 1px solid var(--border);
+    font-weight: 600;
+}
+
+.member-table td {
+    padding: 8px 12px;
+    border-bottom: 1px solid #f0f0f0;
+    vertical-align: top;
+}
+
+.member-table tr:last-child td { border-bottom: none; }
+.member-table .name-col { font-family: monospace; font-weight: 600; }
+.member-table .name-col a { color: var(--text); text-decoration: none; }
+.member-table .type-col { font-family: monospace; color: var(--type); white-space: nowrap; }
+.member-table .default-col { font-family: monospace; color: var(--text-aside); font-size: 12px; }
+.member-table .doc-col { color: var(--text-aside); }
+
+.fn-entry {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    margin-bottom: 12px;
+    overflow: hidden;
+}
+
+.fn-entry .fn-sig {
+    padding: 10px 14px;
+    background: var(--sig-bg);
+    border-bottom: 1px solid var(--border);
+    font-family: monospace;
+    font-size: 13px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0;
+}
+
+.fn-sig .kw   { color: var(--kw); font-weight: 700; margin-right: 5px; }
+.fn-sig .fn   { color: var(--fn); font-weight: 700; }
+.fn-sig .paren{ color: var(--text-aside); }
+.fn-sig .pn   { color: var(--param); }
+.fn-sig .pt   { color: var(--type); }
+.fn-sig .pd   { color: var(--text-aside); }
+.fn-sig .ret  { color: var(--type); }
+.fn-sig .sep  { color: var(--text-aside); margin: 0 2px; }
+
+.fn-entry .fn-body {
+    padding: 12px 14px;
+}
+
+.fn-body .fn-doc { font-size: 13px; color: var(--text); margin-bottom: 10px; }
+.fn-body .fn-doc p { margin-bottom: 4px; }
+
+.fn-body .param-list {
+    font-size: 12px;
+    border-top: 1px solid #f0f0f0;
+    padding-top: 8px;
+    margin-top: 4px;
+}
+
+.fn-body .param-list table {
+    border-collapse: collapse;
+    width: 100%;
+}
+
+.fn-body .param-list th {
+    text-align: left;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--text-aside);
+    padding: 2px 8px 2px 0;
+    font-weight: 600;
+}
+
+.fn-body .param-list td {
+    padding: 2px 8px 2px 0;
+    vertical-align: top;
+}
+
+.fn-body .param-list .p-name { font-family: monospace; font-weight: 700; color: var(--param); }
+.fn-body .param-list .p-type { font-family: monospace; color: var(--type); }
+.fn-body .param-list .p-default { font-family: monospace; color: var(--text-aside); }
+.fn-body .param-list .p-desc { color: var(--text-aside); }
+
+.enum-entry {
+    background: var(--bg2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    margin-bottom: 12px;
+    overflow: hidden;
+}
+
+.enum-entry .enum-sig {
+    padding: 10px 14px;
+    background: var(--sig-bg);
+    border-bottom: 1px solid var(--border);
+    font-family: monospace;
+    font-size: 13px;
+}
+
+.enum-entry .enum-sig .kw { color: var(--kw); font-weight: 700; margin-right: 5px; }
+.enum-entry .enum-body { padding: 10px 14px; }
+.enum-entry .enum-doc { font-size: 13px; color: var(--text-aside); margin-bottom: 8px; }
+
+.enum-val-table { font-family: monospace; font-size: 12px; border-collapse: collapse; }
+.enum-val-table td { padding: 1px 12px 1px 0; }
+.enum-val-table .v-name { font-weight: 700; }
+.enum-val-table .v-val  { color: var(--text-aside); }
+
+.tag {
+    display: inline-block;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 3px;
+    margin-left: 6px;
+    vertical-align: middle;
+}
+.tag-dep { background: #fee2e2; color: #991b1b; }
+.tag-exp { background: #fef3c7; color: #92400e; }
+
+code { font-family: monospace; background: #eef0f4; padding: 1px 4px; border-radius: 3px; font-size: .9em; }
+.sig-param { font-family: monospace; color: var(--param); }
+pre { background: #1e1e2e; color: #cdd6f4; padding: 12px 14px; border-radius: 4px; overflow-x: auto; font-size: 12px; }
+pre code { background: none; padding: 0; color: inherit; }
+p { margin-bottom: .5em; }
+p:last-child { margin-bottom: 0; }
+a { color: var(--link); }
+
+@media (max-width: 720px) {
+    .layout { padding: 0 8px; }
+    nav#sidebar { display: none; }
+    main { padding: 16px 0 40px; }
+}
+</style>
+</head>
+<body>
+<header>
+  <a class="title" href="index.html">qti-neon</a>
+  <span class="sep" style="color:#ccc">|</span>
+  <nav class="breadcrumb"><a href="index.html">qti-neon</a> <span class="sep">/</span> run_tests</nav>
+</header>
+<div class="layout">
+  <nav id="sidebar">
+    <a href="index.html">Overview</a>
+    <div class="nav-section">Classes</div>
+<a href="DtlsConfig.html">DtlsConfig</a>
+<a href="GamePacketRegistry.html">GamePacketRegistry</a>
+<a href="NeonClient.html">NeonClient</a>
+<a href="NeonConfig.html">NeonConfig</a>
+<a href="NeonHost.html">NeonHost</a>
+<a href="NeonLifecycle.html">NeonLifecycle</a>
+<a href="NeonRelay.html">NeonRelay</a>
+<a href="behaviour_runner.html">behaviour_runner</a>
+<a href="config_cases.html">config_cases</a>
+<a href="plugin.html">plugin</a>
+<a href="run_tests.html" class="active">run_tests</a>
+  </nav>
+  <main>
+<div class="page-title">
+  <h1>run_tests <span class="file-tag">run_tests.gd</span></h1>
+  <div class="extends-line">extends <span class="ext-name">SceneTree</span></div>
+  <div class="page-doc"><p>Headless test runner for the QTI Neon GDScript implementation.</p>
+<p><code>godot --headless --path godot -s res://tests/run_tests.gd</code> Exits with status 0 if every test passes.</p></div>
+</div>
+
+<details open>
+  <div class="index-panel">
+    <summary>Index</summary>
+    <div class="index-body">
+      <div class="index-section-label">Constants</div><a href="#const-_Proto">_Proto</a><a href="#const-_Ack">_Ack</a><a href="#const-_Cases">_Cases</a><div class="index-section-label">Properties</div><a href="#var-_failures">_failures</a><a href="#var-_passed">_passed</a><a href="#var-_current">_current</a><a href="#var-tests">tests</a><a href="#var-before">before</a><a href="#var-path">path</a><a href="#var-limbs">limbs</a><a href="#var-carry">carry</a><a href="#var-v">v</a><a href="#var-b">b</a><a href="#var-out">out</a><a href="#var-value">value</a><a href="#var-entries">entries</a><a href="#var-seqs">seqs</a><a href="#var-data">data</a><a href="#var-packet">packet</a><a href="#var-h">h</a><a href="#var-want">want</a><a href="#var-got">got</a><a href="#var-encoded">encoded</a><a href="#var-packet">packet</a><a href="#var-many">many</a><a href="#var-entries">entries</a><a href="#var-cfg">cfg</a><a href="#var-bounds">bounds</a><a href="#var-r">r</a><a href="#var-t">t</a><a href="#var-r">r</a><a href="#var-f">f</a><a href="#var-host">host</a><a href="#var-relay">relay</a><a href="#var-client">client</a><a href="#var-deadline">deadline</a><a href="#var-cfg">cfg</a><a href="#var-relay">relay</a><a href="#var-relay_thread">relay_thread</a><a href="#var-address">address</a><a href="#var-events">events</a><a href="#var-registry">registry</a><a href="#var-host">host</a><a href="#var-host_thread">host_thread</a><a href="#var-client">client</a><a href="#var-client_thread">client_thread</a><a href="#var-failed">failed</a><a href="#var-too_big">too_big</a><div class="index-section-label">Methods</div><a href="#fn-check">check</a><a href="#fn-test_conformance_valid">test_conformance_valid</a><a href="#fn-test_conformance_invalid">test_conformance_invalid</a><a href="#fn-test_is_valid_name">test_is_valid_name</a><a href="#fn-test_encoders_reject_what_decoders_reject">test_encoders_reject_what_decoders_reject</a><a href="#fn-test_config_defaults">test_config_defaults</a><a href="#fn-test_config_bounds">test_config_bounds</a><a href="#fn-test_config_rejects_unknown_and_wrong_types">test_config_rejects_unknown_and_wrong_types</a><a href="#fn-test_registry_rules">test_registry_rules</a><a href="#fn-test_ack_tracker">test_ack_tracker</a><a href="#fn-test_duplicate_filter">test_duplicate_filter</a><a href="#fn-test_lifecycle_rules">test_lifecycle_rules</a><a href="#fn-test_integration">test_integration</a>
+    </div>
+  </div>
+</details>
+<div class="section"><h2>Constants</h2><table class="member-table"><thead><tr><th>Name</th><th>Value</th><th>Description</th></tr></thead><tbody><tr id="const-_Proto"><td class="name-col">_Proto</td><td class="default-col">preload(&quot;res://addons/qti_neon/_protocol.gd&quot;)</td><td class="doc-col"></td></tr><tr id="const-_Ack"><td class="name-col">_Ack</td><td class="default-col">preload(&quot;res://addons/qti_neon/_ack.gd&quot;)</td><td class="doc-col"></td></tr><tr id="const-_Cases"><td class="name-col">_Cases</td><td class="default-col">preload(&quot;res://tests/config_cases.gd&quot;)</td><td class="doc-col"></td></tr></tbody></table></div>
+<div class="section"><h2>Properties</h2><table class="member-table"><thead><tr><th>Type</th><th>Name</th><th>Default</th><th>Description</th></tr></thead><tbody><tr id="var-_failures"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">_failures</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-_passed"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">_passed</td><td class="default-col">0</td><td class="doc-col"></td></tr><tr id="var-_current"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">_current</td><td class="default-col">&quot;&quot;</td><td class="doc-col"></td></tr><tr id="var-tests"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">tests</td><td class="default-col">[</td><td class="doc-col"></td></tr><tr id="var-before"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">before</td><td class="default-col">_failures.size()</td><td class="doc-col"></td></tr><tr id="var-path"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">path</td><td class="default-col">ProjectSettings.globalize_path(&quot;res</td><td class="doc-col"></td></tr><tr id="var-limbs"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">limbs</td><td class="default-col">[0, 0, 0, 0]</td><td class="doc-col"></td></tr><tr id="var-carry"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">carry</td><td class="default-col">ch.to_int()</td><td class="doc-col"></td></tr><tr id="var-v"><td class="type-col"><span class="type-col">int</span></td><td class="name-col">v</td><td class="default-col">limbs[i] * 10 + carry</td><td class="doc-col"></td></tr><tr id="var-b"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">b</td><td class="default-col">PackedByteArray()</td><td class="doc-col"></td></tr><tr id="var-out"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">out</td><td class="default-col">{}</td><td class="doc-col"></td></tr><tr id="var-value"><td class="type-col"><span class="type-col">Variant</span></td><td class="name-col">value</td><td class="default-col">v[k]</td><td class="doc-col"></td></tr><tr id="var-entries"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">entries</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-seqs"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">seqs</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-data"><td class="type-col"><span class="type-col">PackedByteArray</span></td><td class="name-col">data</td><td class="default-col">(v[&quot;bytes&quot;] as String).hex_decode()</td><td class="doc-col"></td></tr><tr id="var-packet"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">packet</td><td class="default-col">_Proto.decode_packet(data)</td><td class="doc-col"></td></tr><tr id="var-h"><td class="type-col"><span class="type-col">Dictionary</span></td><td class="name-col">h</td><td class="default-col">v[&quot;header&quot;]</td><td class="doc-col"></td></tr><tr id="var-want"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">want</td><td class="default-col">_to_payload(v[&quot;payload&quot;])</td><td class="doc-col"></td></tr><tr id="var-got"><td class="type-col"><span class="type-col">Dictionary</span></td><td class="name-col">got</td><td class="default-col">packet[&quot;payload&quot;].duplicate()</td><td class="doc-col"></td></tr><tr id="var-encoded"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">encoded</td><td class="default-col">_Proto.encode_packet(int(h[&quot;packet_type&quot;]), int(h[&quot;sequence&quot;]), int(h[&quot;client_id&quot;]),</td><td class="doc-col"></td></tr><tr id="var-packet"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">packet</td><td class="default-col">_Proto.decode_packet((v[&quot;bytes&quot;] as String).hex_decode())</td><td class="doc-col"></td></tr><tr id="var-many"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">many</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-entries"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">entries</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-cfg"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">cfg</td><td class="default-col">NeonConfig.new()</td><td class="doc-col"></td></tr><tr id="var-bounds"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">bounds</td><td class="default-col">_Cases.RANGES[key]</td><td class="doc-col"></td></tr><tr id="var-r"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">r</td><td class="default-col">GamePacketRegistry.new()</td><td class="doc-col"></td></tr><tr id="var-t"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">t</td><td class="default-col">_Ack.new(100, 2)</td><td class="doc-col"></td></tr><tr id="var-r"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">r</td><td class="default-col">t.process(300)</td><td class="doc-col"></td></tr><tr id="var-f"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">f</td><td class="default-col">_Ack.DuplicateFilter.new()</td><td class="doc-col"></td></tr><tr id="var-host"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">host</td><td class="default-col">NeonHost.new(0, &quot;127.0.0.1</td><td class="doc-col"></td></tr><tr id="var-relay"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">relay</td><td class="default-col">NeonRelay.new(&quot;127.0.0.1&quot;, NeonConfig.new({&quot;buffer_size&quot;</td><td class="doc-col"></td></tr><tr id="var-client"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">client</td><td class="default-col">NeonClient.new(&quot;bad name &quot;)</td><td class="doc-col"></td></tr><tr id="var-deadline"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">deadline</td><td class="default-col">Time.get_ticks_msec() + timeout_ms</td><td class="doc-col"></td></tr><tr id="var-cfg"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">cfg</td><td class="default-col">NeonConfig.new({</td><td class="doc-col"></td></tr><tr id="var-relay"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">relay</td><td class="default-col">NeonRelay.new(&quot;127.0.0.1&quot;, cfg)</td><td class="doc-col"></td></tr><tr id="var-relay_thread"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">relay_thread</td><td class="default-col">Thread.new()</td><td class="doc-col"></td></tr><tr id="var-address"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">address</td><td class="default-col">&quot;127.0.0.1</td><td class="doc-col"></td></tr><tr id="var-events"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">events</td><td class="default-col">{&quot;connected&quot;</td><td class="doc-col"></td></tr><tr id="var-registry"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">registry</td><td class="default-col">GamePacketRegistry.new()</td><td class="doc-col"></td></tr><tr id="var-host"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">host</td><td class="default-col">NeonHost.new(42, address, cfg)</td><td class="doc-col"></td></tr><tr id="var-host_thread"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">host_thread</td><td class="default-col">Thread.new()</td><td class="doc-col"></td></tr><tr id="var-client"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">client</td><td class="default-col">NeonClient.new(&quot;player1&quot;, cfg)</td><td class="doc-col"></td></tr><tr id="var-client_thread"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">client_thread</td><td class="default-col">Thread.new()</td><td class="doc-col"></td></tr><tr id="var-failed"><td class="type-col"><span class="type-col">Array</span></td><td class="name-col">failed</td><td class="default-col">[]</td><td class="doc-col"></td></tr><tr id="var-too_big"><td class="type-col"><span style="color:#ccc">Variant</span></td><td class="name-col">too_big</td><td class="default-col">PackedByteArray()</td><td class="doc-col"></td></tr></tbody></table></div>
+<div class="section"><h2>Methods</h2>
+<div class="fn-entry" id="fn-check"><div class="fn-sig"><span class="kw">func</span><span class="fn">check</span><span class="paren">(</span><span class="pn">cond</span><span class="sep">:</span><span class="pt">bool</span><span class="sep">, </span><span class="pn">what</span><span class="sep">:</span><span class="pt">String</span><span class="paren">)</span></div><div class="fn-body"><div class="param-list"><table><thead><tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td class="p-name">cond</td><td class="p-type">bool</td><td class="p-default"></td><td class="p-desc"></td></tr><tr><td class="p-name">what</td><td class="p-type">String</td><td class="p-default"></td><td class="p-desc"></td></tr></tbody></table></div></div></div>
+<div class="fn-entry" id="fn-test_conformance_valid"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_conformance_valid</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_conformance_invalid"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_conformance_invalid</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_is_valid_name"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_is_valid_name</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_encoders_reject_what_decoders_reject"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_encoders_reject_what_decoders_reject</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_config_defaults"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_config_defaults</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_config_bounds"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_config_bounds</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_config_rejects_unknown_and_wrong_types"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_config_rejects_unknown_and_wrong_types</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_registry_rules"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_registry_rules</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_ack_tracker"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_ack_tracker</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_duplicate_filter"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_duplicate_filter</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_lifecycle_rules"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_lifecycle_rules</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+<div class="fn-entry" id="fn-test_integration"><div class="fn-sig"><span class="kw">func</span><span class="fn">test_integration</span><span class="paren">(</span><span class="paren">)</span></div><div class="fn-body"></div></div>
+</div></main>
+</div>
+</body>
+</html>

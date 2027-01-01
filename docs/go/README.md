@@ -3,7 +3,7 @@
 # qtineon
 
 ```go
-import "github.com/Quiet-Terminal-Interactive/QTINeon/go"
+import "github.com/Quiet-Terminal-Interactive/QTINeon/go/v2"
 ```
 
 Package qtineon is a minimal, game\-agnostic, relay\-based UDP multiplayer protocol library.
@@ -15,14 +15,20 @@ Clients never communicate directly. The relay routes packets by destination ID i
 Run a relay:
 
 ```
-relay := qtineon.NewRelay("0.0.0.0", qtineon.DefaultConfig())
+relay, err := qtineon.NewRelay("0.0.0.0", qtineon.DefaultConfig())
+if err != nil {
+	log.Fatal(err)
+}
 go relay.StartAndRun()
 ```
 
 Start a host:
 
 ```
-host := qtineon.NewHost(42, "relay.example.com:7777", qtineon.DefaultConfig())
+host, err := qtineon.NewHost(42, "relay.example.com:7777", qtineon.DefaultConfig())
+if err != nil {
+	log.Fatal(err)
+}
 host.SetClientConnectCallback(func(id uint8, name string, sessionID int32) {
 	log.Printf("%s joined as %d", name, id)
 })
@@ -32,17 +38,32 @@ go host.StartAndRun()
 Connect a client:
 
 ```
-client := qtineon.NewClient("player1", qtineon.DefaultConfig())
-if err := client.Connect(42, "relay.example.com:7777"); err == nil {
+client, err := qtineon.NewClient("player1", qtineon.DefaultConfig())
+if err != nil {
+	log.Fatal(err)
+}
+client.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte, seq uint16) {
+	// handle game packets
+})
+if client.Connect(42, "relay.example.com:7777") {
 	go client.Run()
 }
 ```
 
-Send a packet:
+Send a game packet \(types 0x10\-0xFF\) to everyone in the session:
 
 ```
-data := encodePosition(x, y, z)
-client.SendPacket(data, qtineon.PacketTypeGamePacket, 0) // 0 = broadcast
+client.SendPacket(encodePosition(x, y, z), 0x10, 0) // 0 = broadcast
+```
+
+Send one that is resent until the receiver acknowledges it:
+
+```
+host.SendReliablePacket(data, 0x11, clientID)
+// on the receiving client, inside the game packet callback:
+if first, _ := client.AcknowledgePacket(sender, seq); first {
+	apply(payload)
+}
 ```
 
 See PROTOCOL.md, ARCHITECTURE.md and CONFIGURATION.md in the repository root for the wire format, topology, and configuration reference shared by every language implementation.
@@ -50,9 +71,11 @@ See PROTOCOL.md, ARCHITECTURE.md and CONFIGURATION.md in the repository root for
 ## Index
 
 - [Constants](<#constants>)
+- [func IsValidName\(name string\) bool](<#IsValidName>)
 - [type Ack](<#Ack>)
   - [func UnmarshalAck\(data \[\]byte\) \(Ack, error\)](<#UnmarshalAck>)
   - [func \(p Ack\) MarshalBinary\(\) \(\[\]byte, error\)](<#Ack.MarshalBinary>)
+- [type ClientInfo](<#ClientInfo>)
 - [type ConnectAccept](<#ConnectAccept>)
   - [func UnmarshalConnectAccept\(data \[\]byte\) \(ConnectAccept, error\)](<#UnmarshalConnectAccept>)
   - [func \(p ConnectAccept\) MarshalBinary\(\) \(\[\]byte, error\)](<#ConnectAccept.MarshalBinary>)
@@ -68,13 +91,16 @@ See PROTOCOL.md, ARCHITECTURE.md and CONFIGURATION.md in the repository root for
 - [type DtlsConfig](<#DtlsConfig>)
   - [func FromKeyStore\(certFile, keyFile string\) \(\*DtlsConfig, error\)](<#FromKeyStore>)
   - [func InsecureTrustAll\(\) \*DtlsConfig](<#InsecureTrustAll>)
+  - [func WithTrustStore\(caFile string\) \(\*DtlsConfig, error\)](<#WithTrustStore>)
 - [type GamePacket](<#GamePacket>)
   - [func UnmarshalGamePacket\(data \[\]byte\) \(GamePacket, error\)](<#UnmarshalGamePacket>)
   - [func \(p GamePacket\) MarshalBinary\(\) \(\[\]byte, error\)](<#GamePacket.MarshalBinary>)
 - [type GamePacketDescriptor](<#GamePacketDescriptor>)
+- [type GamePacketHandler](<#GamePacketHandler>)
 - [type GamePacketRegistry](<#GamePacketRegistry>)
   - [func NewGamePacketRegistry\(\) \*GamePacketRegistry](<#NewGamePacketRegistry>)
   - [func \(r \*GamePacketRegistry\) BuildRegistry\(\) PacketTypeRegistry](<#GamePacketRegistry.BuildRegistry>)
+  - [func \(r \*GamePacketRegistry\) Descriptors\(\) \[\]GamePacketDescriptor](<#GamePacketRegistry.Descriptors>)
   - [func \(r \*GamePacketRegistry\) IsEmpty\(\) bool](<#GamePacketRegistry.IsEmpty>)
   - [func \(r \*GamePacketRegistry\) Register\(packetID uint8, name, description string\) error](<#GamePacketRegistry.Register>)
 - [type HostRegister](<#HostRegister>)
@@ -82,37 +108,50 @@ See PROTOCOL.md, ARCHITECTURE.md and CONFIGURATION.md in the repository root for
   - [func \(p HostRegister\) MarshalBinary\(\) \(\[\]byte, error\)](<#HostRegister.MarshalBinary>)
 - [type NeonClient](<#NeonClient>)
   - [func NewClient\(name string, config \*NeonConfig\) \(\*NeonClient, error\)](<#NewClient>)
+  - [func \(c \*NeonClient\) AcknowledgePacket\(senderID uint8, sequence uint16\) \(bool, error\)](<#NeonClient.AcknowledgePacket>)
   - [func \(c \*NeonClient\) ClientID\(\) \(uint8, bool\)](<#NeonClient.ClientID>)
+  - [func \(c \*NeonClient\) Close\(\) error](<#NeonClient.Close>)
   - [func \(c \*NeonClient\) Connect\(sessionID int32, relayAddress string\) bool](<#NeonClient.Connect>)
   - [func \(c \*NeonClient\) IsRunning\(\) bool](<#NeonClient.IsRunning>)
   - [func \(c \*NeonClient\) LocalAddress\(\) \*net.UDPAddr](<#NeonClient.LocalAddress>)
   - [func \(c \*NeonClient\) ProcessPackets\(\)](<#NeonClient.ProcessPackets>)
   - [func \(c \*NeonClient\) Reconnect\(maxAttempts int\) bool](<#NeonClient.Reconnect>)
   - [func \(c \*NeonClient\) Run\(\)](<#NeonClient.Run>)
-  - [func \(c \*NeonClient\) SendPacket\(payload \[\]byte, packetType uint8, destID uint8\) error](<#NeonClient.SendPacket>)
+  - [func \(c \*NeonClient\) SendPacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonClient.SendPacket>)
+  - [func \(c \*NeonClient\) SendReliablePacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonClient.SendReliablePacket>)
+  - [func \(c \*NeonClient\) SessionConfig\(\) \(SessionConfig, bool\)](<#NeonClient.SessionConfig>)
+  - [func \(c \*NeonClient\) SetDeliveryFailedCallback\(callback func\(sequence uint16\)\)](<#NeonClient.SetDeliveryFailedCallback>)
   - [func \(c \*NeonClient\) SetDisconnectCallback\(callback func\(clientID uint8\)\)](<#NeonClient.SetDisconnectCallback>)
   - [func \(c \*NeonClient\) SetPacketTypeRegistryCallback\(callback func\(PacketTypeRegistry\)\)](<#NeonClient.SetPacketTypeRegistryCallback>)
   - [func \(c \*NeonClient\) SetPongCallback\(callback func\(Pong\)\)](<#NeonClient.SetPongCallback>)
   - [func \(c \*NeonClient\) SetSessionConfigCallback\(callback func\(SessionConfig\)\)](<#NeonClient.SetSessionConfigCallback>)
-  - [func \(c \*NeonClient\) SetUnhandledPacketCallback\(callback func\(packetType, sender uint8, payload \[\]byte\)\)](<#NeonClient.SetUnhandledPacketCallback>)
+  - [func \(c \*NeonClient\) SetUnhandledPacketCallback\(callback GamePacketHandler\)](<#NeonClient.SetUnhandledPacketCallback>)
+  - [func \(c \*NeonClient\) State\(\) State](<#NeonClient.State>)
   - [func \(c \*NeonClient\) Stop\(\) error](<#NeonClient.Stop>)
 - [type NeonConfig](<#NeonConfig>)
   - [func DefaultConfig\(\) \*NeonConfig](<#DefaultConfig>)
   - [func \(c \*NeonConfig\) IsDTLSEnabled\(\) bool](<#NeonConfig.IsDTLSEnabled>)
+  - [func \(c \*NeonConfig\) Validate\(\) error](<#NeonConfig.Validate>)
 - [type NeonHost](<#NeonHost>)
   - [func NewHost\(sessionID int32, relayAddress string, config \*NeonConfig\) \(\*NeonHost, error\)](<#NewHost>)
-  - [func \(h \*NeonHost\) ConnectedClients\(\) map\[uint8\]string](<#NeonHost.ConnectedClients>)
+  - [func \(h \*NeonHost\) AcknowledgePacket\(senderID uint8, sequence uint16\) \(bool, error\)](<#NeonHost.AcknowledgePacket>)
+  - [func \(h \*NeonHost\) Close\(\) error](<#NeonHost.Close>)
+  - [func \(h \*NeonHost\) ConnectedClients\(\) \[\]ClientInfo](<#NeonHost.ConnectedClients>)
   - [func \(h \*NeonHost\) IsRunning\(\) bool](<#NeonHost.IsRunning>)
   - [func \(h \*NeonHost\) LocalAddress\(\) \*net.UDPAddr](<#NeonHost.LocalAddress>)
-  - [func \(h \*NeonHost\) SendPacket\(payload \[\]byte, packetType uint8, destID uint8\) error](<#NeonHost.SendPacket>)
+  - [func \(h \*NeonHost\) SendPacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonHost.SendPacket>)
+  - [func \(h \*NeonHost\) SendReliablePacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonHost.SendReliablePacket>)
+  - [func \(h \*NeonHost\) SessionID\(\) int32](<#NeonHost.SessionID>)
   - [func \(h \*NeonHost\) SetClientConnectCallback\(callback func\(clientID uint8, name string, sessionID int32\)\)](<#NeonHost.SetClientConnectCallback>)
   - [func \(h \*NeonHost\) SetClientDenyCallback\(callback func\(name, reason string\)\)](<#NeonHost.SetClientDenyCallback>)
   - [func \(h \*NeonHost\) SetClientDisconnectCallback\(callback func\(clientID uint8\)\)](<#NeonHost.SetClientDisconnectCallback>)
+  - [func \(h \*NeonHost\) SetDeliveryFailedCallback\(callback func\(sequence uint16\)\)](<#NeonHost.SetDeliveryFailedCallback>)
   - [func \(h \*NeonHost\) SetGamePacketRegistry\(registry \*GamePacketRegistry\)](<#NeonHost.SetGamePacketRegistry>)
   - [func \(h \*NeonHost\) SetPingReceivedCallback\(callback func\(clientID uint8\)\)](<#NeonHost.SetPingReceivedCallback>)
-  - [func \(h \*NeonHost\) SetUnhandledPacketCallback\(callback func\(packetType, sender uint8, payload \[\]byte\)\)](<#NeonHost.SetUnhandledPacketCallback>)
+  - [func \(h \*NeonHost\) SetUnhandledPacketCallback\(callback GamePacketHandler\)](<#NeonHost.SetUnhandledPacketCallback>)
   - [func \(h \*NeonHost\) Start\(\) error](<#NeonHost.Start>)
   - [func \(h \*NeonHost\) StartAndRun\(\) error](<#NeonHost.StartAndRun>)
+  - [func \(h \*NeonHost\) State\(\) State](<#NeonHost.State>)
   - [func \(h \*NeonHost\) Stop\(\) error](<#NeonHost.Stop>)
 - [type NeonPacket](<#NeonPacket>)
   - [func NeonPacketFromBytes\(data \[\]byte\) \(NeonPacket, error\)](<#NeonPacketFromBytes>)
@@ -120,12 +159,14 @@ See PROTOCOL.md, ARCHITECTURE.md and CONFIGURATION.md in the repository root for
   - [func \(p NeonPacket\) ToBytes\(\) \(\[\]byte, error\)](<#NeonPacket.ToBytes>)
 - [type NeonRelay](<#NeonRelay>)
   - [func NewRelay\(bindAddress string, config \*NeonConfig\) \(\*NeonRelay, error\)](<#NewRelay>)
+  - [func \(r \*NeonRelay\) Close\(\) error](<#NeonRelay.Close>)
   - [func \(r \*NeonRelay\) IsRunning\(\) bool](<#NeonRelay.IsRunning>)
   - [func \(r \*NeonRelay\) LocalAddress\(\) \*net.UDPAddr](<#NeonRelay.LocalAddress>)
   - [func \(r \*NeonRelay\) Send\(packet NeonPacket, dest net.UDPAddr\) error](<#NeonRelay.Send>)
   - [func \(r \*NeonRelay\) SetPacketHandler\(handler func\(packet NeonPacket, source net.UDPAddr\) bool\)](<#NeonRelay.SetPacketHandler>)
   - [func \(r \*NeonRelay\) Start\(\) error](<#NeonRelay.Start>)
   - [func \(r \*NeonRelay\) StartAndRun\(\) error](<#NeonRelay.StartAndRun>)
+  - [func \(r \*NeonRelay\) State\(\) State](<#NeonRelay.State>)
   - [func \(r \*NeonRelay\) Stop\(\) error](<#NeonRelay.Stop>)
 - [type PacketHeader](<#PacketHeader>)
   - [func NewPacketHeader\(packetType uint8, sequence uint16, clientID, destinationID uint8\) PacketHeader](<#NewPacketHeader>)
@@ -149,26 +190,46 @@ See PROTOCOL.md, ARCHITECTURE.md and CONFIGURATION.md in the repository root for
 - [type ReconnectRequest](<#ReconnectRequest>)
   - [func UnmarshalReconnectRequest\(data \[\]byte\) \(ReconnectRequest, error\)](<#UnmarshalReconnectRequest>)
   - [func \(p ReconnectRequest\) MarshalBinary\(\) \(\[\]byte, error\)](<#ReconnectRequest.MarshalBinary>)
-- [type ReliablePacketManager](<#ReliablePacketManager>)
-  - [func NewReliablePacketManager\(socket \*neonSocket, destination net.UDPAddr, clientID uint8, cfg \*NeonConfig\) \*ReliablePacketManager](<#NewReliablePacketManager>)
-  - [func \(m \*ReliablePacketManager\) Acknowledge\(sequence uint16\)](<#ReliablePacketManager.Acknowledge>)
-  - [func \(m \*ReliablePacketManager\) HasPending\(\) bool](<#ReliablePacketManager.HasPending>)
-  - [func \(m \*ReliablePacketManager\) IsDuplicate\(senderID uint8, sequence uint16\) bool](<#ReliablePacketManager.IsDuplicate>)
-  - [func \(m \*ReliablePacketManager\) ProcessRetransmissions\(\) error](<#ReliablePacketManager.ProcessRetransmissions>)
-  - [func \(m \*ReliablePacketManager\) SendAckFor\(sequence uint16\) error](<#ReliablePacketManager.SendAckFor>)
-  - [func \(m \*ReliablePacketManager\) SendReliable\(packet NeonPacket\) error](<#ReliablePacketManager.SendReliable>)
-  - [func \(m \*ReliablePacketManager\) SetOnDeliveryFailed\(callback func\(uint16\)\)](<#ReliablePacketManager.SetOnDeliveryFailed>)
 - [type SessionConfig](<#SessionConfig>)
   - [func UnmarshalSessionConfig\(data \[\]byte\) \(SessionConfig, error\)](<#UnmarshalSessionConfig>)
   - [func \(p SessionConfig\) MarshalBinary\(\) \(\[\]byte, error\)](<#SessionConfig.MarshalBinary>)
+- [type State](<#State>)
+  - [func \(s State\) String\(\) string](<#State.String>)
 
 
 ## Constants
+
+<a name="MaxNameLength"></a>
+
+```go
+const (
+    // MaxNameLength is the maximum UTF-8 byte length of a player name or packet type name.
+    MaxNameLength = 64
+    // MaxReasonLength is the maximum UTF-8 byte length of a ConnectDeny reason.
+    MaxReasonLength = 256
+    // MaxDescriptionLength is the maximum UTF-8 byte length of a packet type description.
+    MaxDescriptionLength = 255
+    // MaxEntryCount is the maximum number of PacketTypeRegistry entries, and of Ack sequences.
+    MaxEntryCount = 100
+)
+```
+
+<a name="DuplicateWindow"></a>DuplicateWindow is how many sequence numbers are remembered per sender to detect duplicates.
+
+```go
+const DuplicateWindow = 1024
+```
 
 <a name="HeaderSize"></a>HeaderSize is the fixed byte length of every packet header.
 
 ```go
 const HeaderSize = 8
+```
+
+<a name="LibraryVersion"></a>LibraryVersion is the version of this QTI Neon implementation.
+
+```go
+const LibraryVersion = "2.0.0"
 ```
 
 <a name="MAGIC"></a>MAGIC is the wire magic bytes 0x4E 0x45 \("NE"\).
@@ -183,8 +244,17 @@ const MAGIC uint16 = 0x4E45
 const VERSION uint8 = 0x01
 ```
 
+<a name="IsValidName"></a>
+## func [IsValidName](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L33>)
+
+```go
+func IsValidName(name string) bool
+```
+
+IsValidName reports whether name is acceptable as a player name: 1\-64 UTF\-8 bytes, valid UTF\-8, no control characters \(below U\+0020, or U\+007F\) and no leading or trailing space.
+
 <a name="Ack"></a>
-## type [Ack](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L428-L430>)
+## type [Ack](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L495-L497>)
 
 Ack is the payload for AckType.
 
@@ -197,7 +267,7 @@ type Ack struct {
 ```
 
 <a name="UnmarshalAck"></a>
-### func [UnmarshalAck](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L441>)
+### func [UnmarshalAck](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L511>)
 
 ```go
 func UnmarshalAck(data []byte) (Ack, error)
@@ -206,7 +276,7 @@ func UnmarshalAck(data []byte) (Ack, error)
 
 
 <a name="Ack.MarshalBinary"></a>
-### func \(Ack\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L432>)
+### func \(Ack\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L499>)
 
 ```go
 func (p Ack) MarshalBinary() ([]byte, error)
@@ -214,8 +284,20 @@ func (p Ack) MarshalBinary() ([]byte, error)
 
 
 
+<a name="ClientInfo"></a>
+## type [ClientInfo](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L541-L544>)
+
+ClientInfo is one connected client, as returned by ConnectedClients.
+
+```go
+type ClientInfo struct {
+    ID   uint8
+    Name string
+}
+```
+
 <a name="ConnectAccept"></a>
-## type [ConnectAccept](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L179-L183>)
+## type [ConnectAccept](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L224-L228>)
 
 ConnectAccept is the payload for ConnectAcceptType.
 
@@ -230,7 +312,7 @@ type ConnectAccept struct {
 ```
 
 <a name="UnmarshalConnectAccept"></a>
-### func [UnmarshalConnectAccept](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L193>)
+### func [UnmarshalConnectAccept](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L238>)
 
 ```go
 func UnmarshalConnectAccept(data []byte) (ConnectAccept, error)
@@ -239,7 +321,7 @@ func UnmarshalConnectAccept(data []byte) (ConnectAccept, error)
 
 
 <a name="ConnectAccept.MarshalBinary"></a>
-### func \(ConnectAccept\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L185>)
+### func \(ConnectAccept\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L230>)
 
 ```go
 func (p ConnectAccept) MarshalBinary() ([]byte, error)
@@ -248,7 +330,7 @@ func (p ConnectAccept) MarshalBinary() ([]byte, error)
 
 
 <a name="ConnectDeny"></a>
-## type [ConnectDeny](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L207-L209>)
+## type [ConnectDeny](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L252-L254>)
 
 ConnectDeny is the payload for ConnectDenyType.
 
@@ -261,7 +343,7 @@ type ConnectDeny struct {
 ```
 
 <a name="UnmarshalConnectDeny"></a>
-### func [UnmarshalConnectDeny](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L219>)
+### func [UnmarshalConnectDeny](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L267>)
 
 ```go
 func UnmarshalConnectDeny(data []byte) (ConnectDeny, error)
@@ -270,7 +352,7 @@ func UnmarshalConnectDeny(data []byte) (ConnectDeny, error)
 
 
 <a name="ConnectDeny.MarshalBinary"></a>
-### func \(ConnectDeny\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L211>)
+### func \(ConnectDeny\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L256>)
 
 ```go
 func (p ConnectDeny) MarshalBinary() ([]byte, error)
@@ -279,7 +361,7 @@ func (p ConnectDeny) MarshalBinary() ([]byte, error)
 
 
 <a name="ConnectRequest"></a>
-## type [ConnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L137-L142>)
+## type [ConnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L177-L182>)
 
 ConnectRequest is the payload for ConnectRequestType.
 
@@ -295,7 +377,7 @@ type ConnectRequest struct {
 ```
 
 <a name="UnmarshalConnectRequest"></a>
-### func [UnmarshalConnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L156>)
+### func [UnmarshalConnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L199>)
 
 ```go
 func UnmarshalConnectRequest(data []byte) (ConnectRequest, error)
@@ -304,7 +386,7 @@ func UnmarshalConnectRequest(data []byte) (ConnectRequest, error)
 
 
 <a name="ConnectRequest.MarshalBinary"></a>
-### func \(ConnectRequest\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L144>)
+### func \(ConnectRequest\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L184>)
 
 ```go
 func (p ConnectRequest) MarshalBinary() ([]byte, error)
@@ -313,7 +395,7 @@ func (p ConnectRequest) MarshalBinary() ([]byte, error)
 
 
 <a name="DisconnectNotice"></a>
-## type [DisconnectNotice](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L415>)
+## type [DisconnectNotice](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L482>)
 
 DisconnectNotice is the payload for DisconnectNoticeType.
 
@@ -324,7 +406,7 @@ type DisconnectNotice struct{}
 ```
 
 <a name="UnmarshalDisconnectNotice"></a>
-### func [UnmarshalDisconnectNotice](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L421>)
+### func [UnmarshalDisconnectNotice](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L488>)
 
 ```go
 func UnmarshalDisconnectNotice(data []byte) (DisconnectNotice, error)
@@ -333,7 +415,7 @@ func UnmarshalDisconnectNotice(data []byte) (DisconnectNotice, error)
 
 
 <a name="DisconnectNotice.MarshalBinary"></a>
-### func \(DisconnectNotice\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L417>)
+### func \(DisconnectNotice\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L484>)
 
 ```go
 func (p DisconnectNotice) MarshalBinary() ([]byte, error)
@@ -342,9 +424,9 @@ func (p DisconnectNotice) MarshalBinary() ([]byte, error)
 
 
 <a name="DtlsConfig"></a>
-## type [DtlsConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L25-L27>)
+## type [DtlsConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L26-L30>)
 
-DtlsConfig holds DTLS 1.2/1.3 settings for a NeonRelay \(server\-side, certificate \+ key\) or a NeonHost/NeonClient \(client\-side, trust store\).
+DtlsConfig holds DTLS 1.2 settings for a NeonRelay \(server\-side, certificate \+ key\) or a NeonHost/NeonClient \(client\-side, trust store\).
 
 Relay\-terminated: each peer performs its own handshake with the relay. Encryption is transparent to game code once established.
 
@@ -355,7 +437,7 @@ type DtlsConfig struct {
 ```
 
 <a name="FromKeyStore"></a>
-### func [FromKeyStore](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L31>)
+### func [FromKeyStore](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L33>)
 
 ```go
 func FromKeyStore(certFile, keyFile string) (*DtlsConfig, error)
@@ -364,7 +446,7 @@ func FromKeyStore(certFile, keyFile string) (*DtlsConfig, error)
 FromKeyStore builds a server\-side DtlsConfig from a PEM certificate and private key file. Used by the relay.
 
 <a name="InsecureTrustAll"></a>
-### func [InsecureTrustAll](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L47>)
+### func [InsecureTrustAll](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L67>)
 
 ```go
 func InsecureTrustAll() *DtlsConfig
@@ -372,10 +454,19 @@ func InsecureTrustAll() *DtlsConfig
 
 InsecureTrustAll builds a client\-side DtlsConfig that accepts any certificate presented by the relay.
 
-For development and testing only; it accepts any certificate. For production, supply a DtlsConfig built from a trust store that pins the relay's certificate.
+For development and testing only; it accepts any certificate. For production, use WithTrustStore.
+
+<a name="WithTrustStore"></a>
+### func [WithTrustStore](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L46>)
+
+```go
+func WithTrustStore(caFile string) (*DtlsConfig, error)
+```
+
+WithTrustStore builds a client\-side DtlsConfig that trusts the PEM CA certificates in caFile. Used by hosts and clients: the relay's certificate must chain to one of them and match the relay host name or IP address.
 
 <a name="GamePacket"></a>
-## type [GamePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L490-L492>)
+## type [GamePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L560-L562>)
 
 GamePacket is the payload for any GamePacketType \(type byte \>= 0x10\).
 
@@ -388,7 +479,7 @@ type GamePacket struct {
 ```
 
 <a name="UnmarshalGamePacket"></a>
-### func [UnmarshalGamePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L498>)
+### func [UnmarshalGamePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L568>)
 
 ```go
 func UnmarshalGamePacket(data []byte) (GamePacket, error)
@@ -397,7 +488,7 @@ func UnmarshalGamePacket(data []byte) (GamePacket, error)
 
 
 <a name="GamePacket.MarshalBinary"></a>
-### func \(GamePacket\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L494>)
+### func \(GamePacket\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L564>)
 
 ```go
 func (p GamePacket) MarshalBinary() ([]byte, error)
@@ -406,31 +497,38 @@ func (p GamePacket) MarshalBinary() ([]byte, error)
 
 
 <a name="GamePacketDescriptor"></a>
-## type [GamePacketDescriptor](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L6-L11>)
+## type [GamePacketDescriptor](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L10-L17>)
 
-GamePacketDescriptor is metadata for a single registered game packet type.
+GamePacketDescriptor describes one registered game packet type.
 
 ```go
 type GamePacketDescriptor struct {
-    // PacketID is the wire type byte (must be >= 0x10).
-    PacketID    uint8
-    Name        string
+    // PacketID is the wire type byte, 0x10-0xFF.
+    PacketID uint8
+    // Name is a short name.
+    Name string
+    // Description is a description for debugging and tooling.
     Description string
 }
 ```
 
+<a name="GamePacketHandler"></a>
+## type [GamePacketHandler](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L18>)
+
+GamePacketHandler receives a game packet \(type \>= 0x10\): its type, the sender's client ID, the payload, and the sender's sequence number \(pass it to AcknowledgePacket when the sender used SendReliablePacket\).
+
+```go
+type GamePacketHandler func(packetType, sender uint8, payload []byte, sequence uint16)
+```
+
 <a name="GamePacketRegistry"></a>
-## type [GamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L22-L24>)
+## type [GamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L24-L27>)
 
-GamePacketRegistry is a registry of application\-defined game packet types.
-
-Registered types are advertised to connecting clients via a PacketTypeRegistry packet.
+GamePacketRegistry holds application\-defined game packet types, advertised to clients in a PACKET\_TYPE\_REGISTRY packet. Safe for concurrent use.
 
 ```
 registry := qtineon.NewGamePacketRegistry()
 registry.Register(0x10, "POSITION", "Player position update")
-registry.Register(0x11, "CHAT", "Chat message")
-
 host.SetGamePacketRegistry(registry)
 ```
 
@@ -441,7 +539,7 @@ type GamePacketRegistry struct {
 ```
 
 <a name="NewGamePacketRegistry"></a>
-### func [NewGamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L27>)
+### func [NewGamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L30>)
 
 ```go
 func NewGamePacketRegistry() *GamePacketRegistry
@@ -450,16 +548,25 @@ func NewGamePacketRegistry() *GamePacketRegistry
 NewGamePacketRegistry creates an empty GamePacketRegistry.
 
 <a name="GamePacketRegistry.BuildRegistry"></a>
-### func \(\*GamePacketRegistry\) [BuildRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L43>)
+### func \(\*GamePacketRegistry\) [BuildRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L73>)
 
 ```go
 func (r *GamePacketRegistry) BuildRegistry() PacketTypeRegistry
 ```
 
-BuildRegistry builds the wire\-format PacketTypeRegistry payload from all registered types.
+BuildRegistry builds the PACKET\_TYPE\_REGISTRY payload from the registered types.
+
+<a name="GamePacketRegistry.Descriptors"></a>
+### func \(\*GamePacketRegistry\) [Descriptors](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L66>)
+
+```go
+func (r *GamePacketRegistry) Descriptors() []GamePacketDescriptor
+```
+
+Descriptors returns a snapshot of the registered types in registration order.
 
 <a name="GamePacketRegistry.IsEmpty"></a>
-### func \(\*GamePacketRegistry\) [IsEmpty](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L52>)
+### func \(\*GamePacketRegistry\) [IsEmpty](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L84>)
 
 ```go
 func (r *GamePacketRegistry) IsEmpty() bool
@@ -468,18 +575,16 @@ func (r *GamePacketRegistry) IsEmpty() bool
 IsEmpty reports whether no types have been registered.
 
 <a name="GamePacketRegistry.Register"></a>
-### func \(\*GamePacketRegistry\) [Register](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L34>)
+### func \(\*GamePacketRegistry\) [Register](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L35>)
 
 ```go
 func (r *GamePacketRegistry) Register(packetID uint8, name, description string) error
 ```
 
-Register adds a game packet type to the registry.
-
-packetID must be \>= 0x10. name should be at most 64 characters and description at most 256 characters.
+Register adds a game packet type. It returns an error if packetID is below 0x10 or already registered, name is over 64 UTF\-8 bytes, description is over 255 UTF\-8 bytes, or 100 types are already registered.
 
 <a name="HostRegister"></a>
-## type [HostRegister](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L350-L353>)
+## type [HostRegister](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L417-L420>)
 
 HostRegister is the payload for HostRegisterType.
 
@@ -493,7 +598,7 @@ type HostRegister struct {
 ```
 
 <a name="UnmarshalHostRegister"></a>
-### func [UnmarshalHostRegister](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L362>)
+### func [UnmarshalHostRegister](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L429>)
 
 ```go
 func UnmarshalHostRegister(data []byte) (HostRegister, error)
@@ -502,7 +607,7 @@ func UnmarshalHostRegister(data []byte) (HostRegister, error)
 
 
 <a name="HostRegister.MarshalBinary"></a>
-### func \(HostRegister\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L355>)
+### func \(HostRegister\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L422>)
 
 ```go
 func (p HostRegister) MarshalBinary() ([]byte, error)
@@ -511,15 +616,15 @@ func (p HostRegister) MarshalBinary() ([]byte, error)
 
 
 <a name="NeonClient"></a>
-## type [NeonClient](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L35-L61>)
+## type [NeonClient](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L28-L56>)
 
-NeonClient is a relay\-connected UDP client for the Neon multiplayer protocol.
+NeonClient is a relay\-connected client for the Neon multiplayer protocol.
 
-Connects to a session hosted by a NeonHost through a NeonRelay. The connection handshake is synchronous; ongoing packet processing is driven either by calling Run in a dedicated goroutine or by periodically calling ProcessPackets from the game loop.
+Call Connect to join a session, then drive the client with Run on a dedicated goroutine \(or call ProcessPackets from your own loop\). The client pings the host periodically, acknowledges SESSION\_CONFIG, and can rejoin with Reconnect using the token it was issued. Its behaviour is the same in every QTI Neon implementation; see ARCHITECTURE.md.
 
 ```
 client, err := qtineon.NewClient("player1", qtineon.DefaultConfig())
-client.SetSessionConfigCallback(func(sc qtineon.SessionConfig) { ... })
+client.SetUnhandledPacketCallback(func(t, from uint8, payload []byte, seq uint16) { ... })
 if client.Connect(42, "relay.example.com:7777") {
 	go client.Run()
 }
@@ -532,164 +637,200 @@ type NeonClient struct {
 ```
 
 <a name="NewClient"></a>
-### func [NewClient](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L66>)
+### func [NewClient](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L59>)
 
 ```go
 func NewClient(name string, config *NeonConfig) (*NeonClient, error)
 ```
 
-NewClient creates a client with the given display name.
+NewClient creates a client. name is the player name: 1\-64 UTF\-8 bytes, no control characters, no leading or trailing space \(see IsValidName\). A nil config uses DefaultConfig.
 
-Binds a local UDP socket on an OS\-assigned port.
+<a name="NeonClient.AcknowledgePacket"></a>
+### func \(\*NeonClient\) [AcknowledgePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L418>)
+
+```go
+func (c *NeonClient) AcknowledgePacket(senderID uint8, sequence uint16) (bool, error)
+```
+
+AcknowledgePacket acknowledges a packet received from senderID, so a sender using SendReliablePacket stops resending it. It reports true the first time this packet is acknowledged and false for a duplicate.
 
 <a name="NeonClient.ClientID"></a>
-### func \(\*NeonClient\) [ClientID](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L246>)
+### func \(\*NeonClient\) [ClientID](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L450>)
 
 ```go
 func (c *NeonClient) ClientID() (uint8, bool)
 ```
 
-ClientID returns the client ID assigned by the host, and whether it has been assigned yet.
+ClientID returns the client ID assigned by the host, and false before the first successful connect.
+
+<a name="NeonClient.Close"></a>
+### func \(\*NeonClient\) [Close](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L213>)
+
+```go
+func (c *NeonClient) Close() error
+```
+
+Close stops the client if it is running, otherwise just closes its socket.
 
 <a name="NeonClient.Connect"></a>
-### func \(\*NeonClient\) [Connect](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L127>)
+### func \(\*NeonClient\) [Connect](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L130>)
 
 ```go
 func (c *NeonClient) Connect(sessionID int32, relayAddress string) bool
 ```
 
-Connect connects to sessionID through relayAddress \("host:port"\).
-
-Blocks until the relay accepts or denies the connection, or until the connection timeout elapses. Returns false if denied or timed out.
+Connect joins sessionID through relayAddress \("host:port"\). It blocks until the host accepts or denies the request, or ClientConnectionTimeoutMs passes, and reports whether the client joined.
 
 <a name="NeonClient.IsRunning"></a>
-### func \(\*NeonClient\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L239>)
+### func \(\*NeonClient\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L444>)
 
 ```go
 func (c *NeonClient) IsRunning() bool
 ```
 
-IsRunning reports whether the client processing loop is active.
+IsRunning reports whether the client is in the RUNNING state.
 
 <a name="NeonClient.LocalAddress"></a>
-### func \(\*NeonClient\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L251>)
+### func \(\*NeonClient\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L467>)
 
 ```go
 func (c *NeonClient) LocalAddress() *net.UDPAddr
 ```
 
-LocalAddress returns the local address the client's socket is bound to.
+LocalAddress returns the local address of the client's socket.
 
 <a name="NeonClient.ProcessPackets"></a>
-### func \(\*NeonClient\) [ProcessPackets](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L273>)
+### func \(\*NeonClient\) [ProcessPackets](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L230>)
 
 ```go
 func (c *NeonClient) ProcessPackets()
 ```
 
-ProcessPackets drains all currently buffered inbound packets and fires callbacks.
-
-Use this instead of Run when integrating with an external game loop.
+ProcessPackets handles every waiting packet, then sends the periodic ping and any due reliable resends. Call it from your own loop instead of Run if you prefer.
 
 <a name="NeonClient.Reconnect"></a>
-### func \(\*NeonClient\) [Reconnect](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L383>)
+### func \(\*NeonClient\) [Reconnect](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L318>)
 
 ```go
 func (c *NeonClient) Reconnect(maxAttempts int) bool
 ```
 
-Reconnect attempts to rejoin the last session using the stored session token.
-
-Uses exponential backoff between attempts. Creates a new socket if the existing one is closed. maxAttempts overrides config.ClientMaxReconnectAttempts when non\-zero.
+Reconnect rejoins the session using the stored token, for example after a network change or after Stop. Attempts are spaced by an exponential backoff starting at ClientInitialReconnectDelayMs; maxAttempts of 0 or less uses ClientMaxReconnectAttempts. A denial ends the attempts immediately. On success the client is running again; call Run again if its loop had exited. It reports whether the client rejoined.
 
 <a name="NeonClient.Run"></a>
-### func \(\*NeonClient\) [Run](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L261>)
+### func \(\*NeonClient\) [Run](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L221>)
 
 ```go
 func (c *NeonClient) Run()
 ```
 
-Run drives the client processing loop until Stop is called.
-
-Drains inbound packets and fires auto\-pings on each iteration. Intended to run in a dedicated goroutine:
-
-```
-go client.Run()
-```
+Run runs the client loop until the client stops. Intended to run on a dedicated goroutine.
 
 <a name="NeonClient.SendPacket"></a>
-### func \(\*NeonClient\) [SendPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L373>)
+### func \(\*NeonClient\) [SendPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L393>)
 
 ```go
-func (c *NeonClient) SendPacket(payload []byte, packetType uint8, destID uint8) error
+func (c *NeonClient) SendPacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
 ```
 
-SendPacket sends a game\-specific payload through the relay.
+SendPacket sends a game packet of packetType \(0x10\-0xFF\) to destID: 0 broadcasts to the whole session, 1 is the host, 2\-254 a client. Once SESSION\_CONFIG has arrived the payload must be at most its MaxPacketSize. It returns the packet's sequence number.
 
-packetType must be \>= 0x10. destID is the destination client ID, or 0 to broadcast to all session peers.
+<a name="NeonClient.SendReliablePacket"></a>
+### func \(\*NeonClient\) [SendReliablePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L402>)
+
+```go
+func (c *NeonClient) SendReliablePacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
+```
+
+SendReliablePacket sends a game packet to one peer \(1 is the host, 2\-254 a client\) and resends it until that peer acknowledges it with AcknowledgePacket. If it is never acknowledged, the delivery failed callback fires. It returns the packet's sequence number.
+
+<a name="NeonClient.SessionConfig"></a>
+### func \(\*NeonClient\) [SessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L459>)
+
+```go
+func (c *NeonClient) SessionConfig() (SessionConfig, bool)
+```
+
+SessionConfig returns the last SESSION\_CONFIG received, and false if none has arrived yet.
+
+<a name="NeonClient.SetDeliveryFailedCallback"></a>
+### func \(\*NeonClient\) [SetDeliveryFailedCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L123>)
+
+```go
+func (c *NeonClient) SetDeliveryFailedCallback(callback func(sequence uint16))
+```
+
+SetDeliveryFailedCallback sets the callback fired with the sequence number of a reliable packet that was never acknowledged.
 
 <a name="NeonClient.SetDisconnectCallback"></a>
-### func \(\*NeonClient\) [SetDisconnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L117>)
+### func \(\*NeonClient\) [SetDisconnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L116>)
 
 ```go
 func (c *NeonClient) SetDisconnectCallback(callback func(clientID uint8))
 ```
 
-SetDisconnectCallback sets a callback fired when a DisconnectNotice is received, with the disconnecting peer's clientID.
+SetDisconnectCallback sets the callback fired with the client ID of a peer that disconnected; 1 means the host left and the session ended.
 
 <a name="NeonClient.SetPacketTypeRegistryCallback"></a>
-### func \(\*NeonClient\) [SetPacketTypeRegistryCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L103>)
+### func \(\*NeonClient\) [SetPacketTypeRegistryCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L102>)
 
 ```go
 func (c *NeonClient) SetPacketTypeRegistryCallback(callback func(PacketTypeRegistry))
 ```
 
-SetPacketTypeRegistryCallback sets a callback fired when the host broadcasts its PacketTypeRegistry.
+SetPacketTypeRegistryCallback sets the callback fired with the host's game packet type registry.
 
 <a name="NeonClient.SetPongCallback"></a>
-### func \(\*NeonClient\) [SetPongCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L87>)
+### func \(\*NeonClient\) [SetPongCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L88>)
 
 ```go
 func (c *NeonClient) SetPongCallback(callback func(Pong))
 ```
 
-SetPongCallback sets a callback fired when a Pong is received.
+SetPongCallback sets the callback fired with every Pong received.
 
 <a name="NeonClient.SetSessionConfigCallback"></a>
-### func \(\*NeonClient\) [SetSessionConfigCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L96>)
+### func \(\*NeonClient\) [SetSessionConfigCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L95>)
 
 ```go
 func (c *NeonClient) SetSessionConfigCallback(callback func(SessionConfig))
 ```
 
-SetSessionConfigCallback sets a callback fired when the host delivers a SessionConfig.
-
-The client ACKs automatically; the callback is for application use only.
+SetSessionConfigCallback sets the callback fired with the session parameters when the host sends SESSION\_CONFIG \(after it is ACKed\).
 
 <a name="NeonClient.SetUnhandledPacketCallback"></a>
-### func \(\*NeonClient\) [SetUnhandledPacketCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L110>)
+### func \(\*NeonClient\) [SetUnhandledPacketCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L109>)
 
 ```go
-func (c *NeonClient) SetUnhandledPacketCallback(callback func(packetType, sender uint8, payload []byte))
+func (c *NeonClient) SetUnhandledPacketCallback(callback GamePacketHandler)
 ```
 
-SetUnhandledPacketCallback sets a callback fired for packets not handled by the protocol layer, with \(packetType, senderClientID, payload\).
+SetUnhandledPacketCallback sets the callback fired for every game packet addressed to this client.
+
+<a name="NeonClient.State"></a>
+### func \(\*NeonClient\) [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L447>)
+
+```go
+func (c *NeonClient) State() State
+```
+
+State returns the client's lifecycle state.
 
 <a name="NeonClient.Stop"></a>
-### func \(\*NeonClient\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L211>)
+### func \(\*NeonClient\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L204>)
 
 ```go
 func (c *NeonClient) Stop() error
 ```
 
-Stop sends a disconnect notice and closes the socket.
+Stop sends DISCONNECT\_NOTICE and closes the socket.
 
 <a name="NeonConfig"></a>
-## type [NeonConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L15-L76>)
+## type [NeonConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L16-L73>)
 
-NeonConfig holds configuration shared across NeonRelay, NeonHost, and NeonClient.
+NeonConfig holds the configuration shared by NeonRelay, NeonHost and NeonClient.
 
-Obtain defaults with DefaultConfig\(\) and customise fields directly:
+Start from DefaultConfig and change fields directly:
 
 ```
 cfg := qtineon.DefaultConfig()
@@ -697,84 +838,82 @@ cfg.RelayPort = 9001
 cfg.HostSessionTickRate = 30
 ```
 
-One instance can be shared across components in the same process, \*except\* when DTLS is enabled, the relay requires a server\-side DTLS field \(certificate \+ key\) and hosts/clients require a client\-side DTLS field \(trust store\). Use separate instances when using DTLS.
+Every option, its default and its valid range are the same in every QTI Neon implementation \(see CONFIGURATION.md\). The component constructors call Validate and return its error.
+
+One instance can be shared by components in the same process, except when DTLS is enabled: the relay needs a server DtlsConfig and hosts and clients need a client one.
 
 ```go
 type NeonConfig struct {
-    // BufferSize is the UDP receive buffer size in bytes.
+    // BufferSize: Maximum UDP datagram size in bytes that is accepted when EnforceBufferSize is true.
     BufferSize int
-    // BufferPoolInitSize is reserved; stored but not used.
-    BufferPoolInitSize int
-    // BufferPoolMaxSize is reserved; stored but not used.
-    BufferPoolMaxSize int
-    // EnforceBufferSize drops datagrams that exactly fill the receive buffer (likely truncated).
+    // EnforceBufferSize: If true, received datagrams longer than BufferSize are discarded. If false, datagrams of any size up to 65535 bytes are accepted.
     EnforceBufferSize bool
-    // RelayPort is the UDP port the relay binds to.
+    // RelayPort: UDP port the relay binds to. 0 picks an ephemeral port.
     RelayPort int
-    // RelayCleanupIntervalMs is how often stale sessions/connections are evicted (ms).
+    // RelayCleanupIntervalMs: How often the relay evicts stale peers, pending requests and rate limiters (ms).
     RelayCleanupIntervalMs int
-    // RelayClientTimeoutMs is how long since last activity before a peer is considered stale (ms).
+    // RelayClientTimeoutMs: How long a peer, pending connection or rate limiter may be silent before the relay evicts it (ms).
     RelayClientTimeoutMs int
-    // RelayMainLoopSleepMs is the sleep between relay processing loop iterations (ms).
+    // RelayMainLoopSleepMs: Sleep between relay loop iterations (ms).
     RelayMainLoopSleepMs int
-    // MaxPendingConnections is the max clients simultaneously in the connection handshake queue.
+    // MaxPendingConnections: Maximum connection requests, and separately reconnect requests, the relay holds while waiting for hosts.
     MaxPendingConnections int
-    // MaxRateLimiters is the max number of per-source rate limiter instances; cleared entirely when exceeded.
+    // MaxRateLimiters: Maximum number of source addresses the relay tracks for rate limiting. Packets from new sources are dropped when full.
     MaxRateLimiters int
-    // MaxPacketsPerSecond is the per-source packet rate limit; excess packets are silently dropped.
+    // MaxPacketsPerSecond: Maximum packets per second the relay accepts from one source address.
     MaxPacketsPerSecond int
-    // MaxClientsPerSession is the maximum connected clients per session, not counting the host.
+    // MaxClientsPerSession: Maximum connected clients in one session, enforced by both the relay and the host.
     MaxClientsPerSession int
-    // HostAckTimeoutMs is how long to wait for a SESSION_CONFIG ACK before retransmitting (ms).
+    // MaxTotalConnections: Maximum connected clients across all sessions on one relay.
+    MaxTotalConnections int
+    // HostAckTimeoutMs: How long the host waits for a SESSION_CONFIG acknowledgement before resending it (ms).
     HostAckTimeoutMs int
-    // HostMaxAckRetries is the max SESSION_CONFIG retransmit attempts before giving up.
+    // HostMaxAckRetries: How many times the host resends an unacknowledged SESSION_CONFIG.
     HostMaxAckRetries int
-    // HostSessionTokenTimeoutMs is the reconnect token validity window, 5 minutes by default (ms).
+    // HostSessionTokenTimeoutMs: How long a disconnected client's reconnect token stays valid (ms).
     HostSessionTokenTimeoutMs int
-    // HostGracefulShutdownTimeoutMs is how long Stop() waits for pending ACKs to drain (ms).
+    // HostGracefulShutdownTimeoutMs: How long NeonHost.stop() waits for outstanding acknowledgements (ms).
     HostGracefulShutdownTimeoutMs int
-    // HostProcessingLoopSleepMs is the sleep between host processing loop iterations (ms).
+    // HostProcessingLoopSleepMs: Sleep between host loop iterations (ms).
     HostProcessingLoopSleepMs int
-    // HostSessionTickRate is the tick rate advertised to clients in SESSION_CONFIG.
+    // HostPingIntervalMs: How often the host pings the relay to keep its session registered (ms).
+    HostPingIntervalMs int
+    // HostSessionTickRate: Tick rate advertised to clients in SESSION_CONFIG.
     HostSessionTickRate int16
-    // HostSessionMaxPacketSize is the max game packet size advertised in SESSION_CONFIG (bytes).
+    // HostSessionMaxPacketSize: Maximum game packet payload size in bytes, advertised to clients and enforced on send.
     HostSessionMaxPacketSize int16
-    // ClientConnectionTimeoutMs is the max time to wait for CONNECT_ACCEPT during handshake (ms).
+    // ClientConnectionTimeoutMs: Timeout for the DTLS handshake, relay registration, connect and each reconnect attempt (ms).
     ClientConnectionTimeoutMs int
-    // ClientPingIntervalMs is how often to send an auto-ping when the processing loop is running (ms).
+    // ClientPingIntervalMs: How often a client pings the host (ms).
     ClientPingIntervalMs int
-    // ClientInitialReconnectDelayMs is the initial backoff delay between reconnect attempts (ms).
+    // ClientInitialReconnectDelayMs: Delay before the second reconnect attempt; doubles after each failed attempt (ms).
     ClientInitialReconnectDelayMs int
-    // ClientMaxReconnectDelayMs is the maximum backoff delay between reconnect attempts (ms).
+    // ClientMaxReconnectDelayMs: Upper bound for the reconnect delay (ms).
     ClientMaxReconnectDelayMs int
-    // ClientMaxReconnectAttempts is the max reconnect attempts before Reconnect() returns false.
+    // ClientMaxReconnectAttempts: Default number of reconnect attempts.
     ClientMaxReconnectAttempts int
-    // ClientProcessingLoopSleepMs is the sleep between client processing loop iterations (ms).
+    // ClientProcessingLoopSleepMs: Sleep between client loop iterations (ms).
     ClientProcessingLoopSleepMs int
-    // ReliablePacketTimeoutMs is the per-packet ACK timeout before retransmit (ms).
+    // ReliablePacketTimeoutMs: How long to wait for an ACK before resending a reliable packet (ms).
     ReliablePacketTimeoutMs int
-    // ReliablePacketMaxRetries is the max retransmit attempts before OnDeliveryFailed fires.
+    // ReliablePacketMaxRetries: How many times a reliable packet is resent before delivery is reported as failed.
     ReliablePacketMaxRetries int
     // DTLS is the DTLS configuration, or nil to disable encryption.
-    //
-    // The relay must use a server-side DtlsConfig (with certificate + key).
-    // Hosts and clients must use a client-side DtlsConfig (with trust store).
-    // Do not share a single NeonConfig between the relay and a host/client when DTLS is enabled.
     DTLS *DtlsConfig
 }
 ```
 
 <a name="DefaultConfig"></a>
-### func [DefaultConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L80>)
+### func [DefaultConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L76>)
 
 ```go
 func DefaultConfig() *NeonConfig
 ```
 
-DefaultConfig returns a NeonConfig populated with the defaults shared by every QTI Neon implementation. See CONFIGURATION.md in the repository root for the canonical reference.
+DefaultConfig returns a NeonConfig holding the defaults shared by every QTI Neon implementation.
 
 <a name="NeonConfig.IsDTLSEnabled"></a>
-### func \(\*NeonConfig\) [IsDTLSEnabled](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L119>)
+### func \(\*NeonConfig\) [IsDTLSEnabled](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L109>)
 
 ```go
 func (c *NeonConfig) IsDTLSEnabled() bool
@@ -782,20 +921,30 @@ func (c *NeonConfig) IsDTLSEnabled() bool
 
 IsDTLSEnabled reports whether a DtlsConfig has been set.
 
+<a name="NeonConfig.Validate"></a>
+### func \(\*NeonConfig\) [Validate](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L116>)
+
+```go
+func (c *NeonConfig) Validate() error
+```
+
+Validate returns an error naming the first option that is out of range.
+
 <a name="NeonHost"></a>
-## type [NeonHost](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L52-L79>)
+## type [NeonHost](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L54-L80>)
 
 NeonHost is a session host for the Neon multiplayer protocol.
 
-Registers a session with a NeonRelay, accepts client connections, manages session state, and reliably delivers SessionConfig to each connecting client. The host always occupies client ID 1; player IDs start at 2.
+The host registers a session with the relay, admits clients \(assigning client IDs and reconnect tokens\), delivers SESSION\_CONFIG reliably, answers pings, and hands game packets to the application. Its behaviour is the same in every QTI Neon implementation; see ARCHITECTURE.md.
 
 ```
 host, err := qtineon.NewHost(42, "relay.example.com:7777", qtineon.DefaultConfig())
-host.SetClientConnectCallback(func(cid uint8, name string, sid int32) { ... })
+host.SetClientConnectCallback(func(id uint8, name string, sid int32) { ... })
+host.SetUnhandledPacketCallback(func(t, from uint8, payload []byte, seq uint16) { ... })
 go host.StartAndRun()
-// … later …
-host.Stop()
 ```
+
+Callbacks run on the goroutine running StartAndRun.
 
 ```go
 type NeonHost struct {
@@ -804,143 +953,187 @@ type NeonHost struct {
 ```
 
 <a name="NewHost"></a>
-### func [NewHost](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L82>)
+### func [NewHost](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L83>)
 
 ```go
 func NewHost(sessionID int32, relayAddress string, config *NeonConfig) (*NeonHost, error)
 ```
 
-NewHost creates a host for sessionID that will register with relayAddress \("host:port"\).
+NewHost creates a host for sessionID \(which must be positive\) that will register with relayAddress \("host:port"\). A nil config uses DefaultConfig.
+
+<a name="NeonHost.AcknowledgePacket"></a>
+### func \(\*NeonHost\) [AcknowledgePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L521>)
+
+```go
+func (h *NeonHost) AcknowledgePacket(senderID uint8, sequence uint16) (bool, error)
+```
+
+AcknowledgePacket acknowledges a packet received from senderID, so a sender using SendReliablePacket stops resending it. It reports true the first time this packet is acknowledged and false for a duplicate.
+
+<a name="NeonHost.Close"></a>
+### func \(\*NeonHost\) [Close](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L220>)
+
+```go
+func (h *NeonHost) Close() error
+```
+
+Close stops the host if it is running, otherwise just closes its socket.
 
 <a name="NeonHost.ConnectedClients"></a>
 ### func \(\*NeonHost\) [ConnectedClients](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L547>)
 
 ```go
-func (h *NeonHost) ConnectedClients() map[uint8]string
+func (h *NeonHost) ConnectedClients() []ClientInfo
 ```
 
-ConnectedClients returns a snapshot of \{clientID: playerName\} for all connected clients.
+ConnectedClients returns a snapshot of connected clients ordered by ID.
 
 <a name="NeonHost.IsRunning"></a>
-### func \(\*NeonHost\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L287>)
+### func \(\*NeonHost\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L244>)
 
 ```go
 func (h *NeonHost) IsRunning() bool
 ```
 
-IsRunning reports whether the host processing loop is active.
+IsRunning reports whether the host is in the RUNNING state.
 
 <a name="NeonHost.LocalAddress"></a>
-### func \(\*NeonHost\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L294>)
+### func \(\*NeonHost\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L253>)
 
 ```go
 func (h *NeonHost) LocalAddress() *net.UDPAddr
 ```
 
-LocalAddress returns the local address the host's socket is bound to.
+LocalAddress returns the local address of the host's socket.
 
 <a name="NeonHost.SendPacket"></a>
-### func \(\*NeonHost\) [SendPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L541>)
+### func \(\*NeonHost\) [SendPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L496>)
 
 ```go
-func (h *NeonHost) SendPacket(payload []byte, packetType uint8, destID uint8) error
+func (h *NeonHost) SendPacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
 ```
 
-SendPacket sends a game\-specific payload through the relay.
+SendPacket sends a game packet of packetType \(0x10\-0xFF\) to destID \(a client ID, or 0 to broadcast to every client\). The payload must be at most HostSessionMaxPacketSize bytes. It returns the packet's sequence number.
 
-packetType must be \>= 0x10. destID is the destination client ID, or 0 to broadcast to all peers.
+<a name="NeonHost.SendReliablePacket"></a>
+### func \(\*NeonHost\) [SendReliablePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L505>)
+
+```go
+func (h *NeonHost) SendReliablePacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
+```
+
+SendReliablePacket sends a game packet to one client \(2\-254\) and resends it until that client acknowledges it with AcknowledgePacket. If it is never acknowledged, the delivery failed callback fires. It returns the packet's sequence number.
+
+<a name="NeonHost.SessionID"></a>
+### func \(\*NeonHost\) [SessionID](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L250>)
+
+```go
+func (h *NeonHost) SessionID() int32
+```
+
+SessionID returns the session this host serves.
 
 <a name="NeonHost.SetClientConnectCallback"></a>
-### func \(\*NeonHost\) [SetClientConnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L116>)
+### func \(\*NeonHost\) [SetClientConnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L118>)
 
 ```go
 func (h *NeonHost) SetClientConnectCallback(callback func(clientID uint8, name string, sessionID int32))
 ```
 
-SetClientConnectCallback sets a callback fired when a client joins or rejoins, with \(clientID, playerName, sessionID\).
+SetClientConnectCallback sets the callback fired with \(clientID, name, sessionID\) when a client joins or rejoins.
 
 <a name="NeonHost.SetClientDenyCallback"></a>
-### func \(\*NeonHost\) [SetClientDenyCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L123>)
+### func \(\*NeonHost\) [SetClientDenyCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L125>)
 
 ```go
 func (h *NeonHost) SetClientDenyCallback(callback func(name, reason string))
 ```
 
-SetClientDenyCallback sets a callback fired when a connection request is denied, with \(playerName, reason\).
+SetClientDenyCallback sets the callback fired with \(name, reason\) when the host denies a connection or reconnection by a known name.
 
 <a name="NeonHost.SetClientDisconnectCallback"></a>
-### func \(\*NeonHost\) [SetClientDisconnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L130>)
+### func \(\*NeonHost\) [SetClientDisconnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L132>)
 
 ```go
 func (h *NeonHost) SetClientDisconnectCallback(callback func(clientID uint8))
 ```
 
-SetClientDisconnectCallback sets a callback fired when a client disconnects, with the disconnecting clientID.
+SetClientDisconnectCallback sets the callback fired with the client ID when a client disconnects or the relay evicts it.
+
+<a name="NeonHost.SetDeliveryFailedCallback"></a>
+### func \(\*NeonHost\) [SetDeliveryFailedCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L153>)
+
+```go
+func (h *NeonHost) SetDeliveryFailedCallback(callback func(sequence uint16))
+```
+
+SetDeliveryFailedCallback sets the callback fired with the sequence number of a reliable packet that was never acknowledged.
 
 <a name="NeonHost.SetGamePacketRegistry"></a>
-### func \(\*NeonHost\) [SetGamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L153>)
+### func \(\*NeonHost\) [SetGamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L160>)
 
 ```go
 func (h *NeonHost) SetGamePacketRegistry(registry *GamePacketRegistry)
 ```
 
-SetGamePacketRegistry sets the registry of game packet types advertised to connecting clients.
-
-When not set, an empty PacketTypeRegistry is sent.
+SetGamePacketRegistry sets the game packet types advertised to clients. Without one, an empty registry is sent.
 
 <a name="NeonHost.SetPingReceivedCallback"></a>
-### func \(\*NeonHost\) [SetPingReceivedCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L137>)
+### func \(\*NeonHost\) [SetPingReceivedCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L139>)
 
 ```go
 func (h *NeonHost) SetPingReceivedCallback(callback func(clientID uint8))
 ```
 
-SetPingReceivedCallback sets a callback fired when a PING is received, with the sender's clientID.
+SetPingReceivedCallback sets the callback fired with the sender's client ID for every PING received from a client.
 
 <a name="NeonHost.SetUnhandledPacketCallback"></a>
-### func \(\*NeonHost\) [SetUnhandledPacketCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L144>)
+### func \(\*NeonHost\) [SetUnhandledPacketCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L146>)
 
 ```go
-func (h *NeonHost) SetUnhandledPacketCallback(callback func(packetType, sender uint8, payload []byte))
+func (h *NeonHost) SetUnhandledPacketCallback(callback GamePacketHandler)
 ```
 
-SetUnhandledPacketCallback sets a callback fired for game\-specific packets, with \(packetType, senderClientID, payload\).
+SetUnhandledPacketCallback sets the callback fired for every game packet \(type \>= 0x10\).
 
 <a name="NeonHost.Start"></a>
-### func \(\*NeonHost\) [Start](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L163>)
+### func \(\*NeonHost\) [Start](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L167>)
 
 ```go
 func (h *NeonHost) Start() error
 ```
 
-Start registers with the relay without entering the processing loop.
-
-Blocks until the relay acknowledges the registration or the connection timeout elapses. Call StartAndRun for typical use.
+Start registers the session with the relay without running the loop. Use StartAndRun instead for typical use.
 
 <a name="NeonHost.StartAndRun"></a>
-### func \(\*NeonHost\) [StartAndRun](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L269>)
+### func \(\*NeonHost\) [StartAndRun](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L228>)
 
 ```go
 func (h *NeonHost) StartAndRun() error
 ```
 
-StartAndRun registers with the relay and blocks in the processing loop until Stop is called.
+StartAndRun registers with the relay and runs the host loop until Stop is called.
 
+<a name="NeonHost.State"></a>
+### func \(\*NeonHost\) [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L247>)
+
+```go
+func (h *NeonHost) State() State
 ```
-go host.StartAndRun()
-```
+
+State returns the host's lifecycle state.
 
 <a name="NeonHost.Stop"></a>
-### func \(\*NeonHost\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L225>)
+### func \(\*NeonHost\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L206>)
 
 ```go
 func (h *NeonHost) Stop() error
 ```
 
-Stop sends a disconnect notice, drains pending ACKs, and closes the socket.
+Stop waits up to HostGracefulShutdownTimeoutMs for SESSION\_CONFIG ACKs, sends DISCONNECT\_NOTICE and closes the socket.
 
 <a name="NeonPacket"></a>
-## type [NeonPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L507-L510>)
+## type [NeonPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L577-L580>)
 
 NeonPacket is a fully parsed Neon protocol packet.
 
@@ -954,7 +1147,7 @@ type NeonPacket struct {
 ```
 
 <a name="NeonPacketFromBytes"></a>
-### func [NeonPacketFromBytes](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L534>)
+### func [NeonPacketFromBytes](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L604>)
 
 ```go
 func NeonPacketFromBytes(data []byte) (NeonPacket, error)
@@ -963,7 +1156,7 @@ func NeonPacketFromBytes(data []byte) (NeonPacket, error)
 NeonPacketFromBytes parses a complete packet from data.
 
 <a name="NewNeonPacket"></a>
-### func [NewNeonPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L513>)
+### func [NewNeonPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L583>)
 
 ```go
 func NewNeonPacket(packetType PacketType, sequence uint16, clientID, destID uint8, payload Payload) NeonPacket
@@ -972,7 +1165,7 @@ func NewNeonPacket(packetType PacketType, sequence uint16, clientID, destID uint
 NewNeonPacket is a convenience constructor that fills the header magic and version.
 
 <a name="NeonPacket.ToBytes"></a>
-### func \(NeonPacket\) [ToBytes](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L521>)
+### func \(NeonPacket\) [ToBytes](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L591>)
 
 ```go
 func (p NeonPacket) ToBytes() ([]byte, error)
@@ -981,20 +1174,22 @@ func (p NeonPacket) ToBytes() ([]byte, error)
 ToBytes serialises the complete packet to bytes.
 
 <a name="NeonRelay"></a>
-## type [NeonRelay](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L46-L62>)
+## type [NeonRelay](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L42-L56>)
 
 NeonRelay is a UDP relay server for the Neon multiplayer protocol.
 
-Routes packets between session hosts and clients. The relay is stateless with respect to game logic, it only understands protocol lifecycle packets and routes everything else by destination ID.
+A relay routes packets between session hosts and clients. It manages session membership, enforces per\-source rate limits, mediates the connect and reconnect handshakes, and evicts silent peers. It never interprets game packets. The exact behaviour is specified in ARCHITECTURE.md and is the same in every QTI Neon implementation.
 
 ```
 relay, err := qtineon.NewRelay("0.0.0.0", qtineon.DefaultConfig())
 go relay.StartAndRun()
-// … later …
+// ... later ...
 relay.Stop()
 ```
 
-Custom packet handling can be added with SetPacketHandler, replying via Send.
+Custom packet handling can be added with SetPacketHandler, replying with Send.
+
+All packet handling happens on the goroutine running StartAndRun.
 
 ```go
 type NeonRelay struct {
@@ -1003,25 +1198,34 @@ type NeonRelay struct {
 ```
 
 <a name="NewRelay"></a>
-### func [NewRelay](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L65>)
+### func [NewRelay](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L59>)
 
 ```go
 func NewRelay(bindAddress string, config *NeonConfig) (*NeonRelay, error)
 ```
 
-NewRelay creates a relay bound to bindAddress on config.RelayPort.
+NewRelay creates a relay bound to bindAddress \(an IP address or host name, e.g. "0.0.0.0"\) on config.RelayPort. A nil config uses DefaultConfig.
+
+<a name="NeonRelay.Close"></a>
+### func \(\*NeonRelay\) [Close](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L113>)
+
+```go
+func (r *NeonRelay) Close() error
+```
+
+Close stops the relay if it is running, otherwise just closes its socket.
 
 <a name="NeonRelay.IsRunning"></a>
-### func \(\*NeonRelay\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L147>)
+### func \(\*NeonRelay\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L139>)
 
 ```go
 func (r *NeonRelay) IsRunning() bool
 ```
 
-IsRunning reports whether the relay processing loop is active.
+IsRunning reports whether the relay is in the RUNNING state.
 
 <a name="NeonRelay.LocalAddress"></a>
-### func \(\*NeonRelay\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L152>)
+### func \(\*NeonRelay\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L145>)
 
 ```go
 func (r *NeonRelay) LocalAddress() *net.UDPAddr
@@ -1030,58 +1234,65 @@ func (r *NeonRelay) LocalAddress() *net.UDPAddr
 LocalAddress returns the local address the relay is bound to.
 
 <a name="NeonRelay.Send"></a>
-### func \(\*NeonRelay\) [Send](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L98>)
+### func \(\*NeonRelay\) [Send](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L92>)
 
 ```go
 func (r *NeonRelay) Send(packet NeonPacket, dest net.UDPAddr) error
 ```
 
-Send sends a packet to dest, encrypting via DTLS if a session exists.
+Send sends a packet to dest, encrypting it if a DTLS session with that address exists.
 
 <a name="NeonRelay.SetPacketHandler"></a>
-### func \(\*NeonRelay\) [SetPacketHandler](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L93>)
+### func \(\*NeonRelay\) [SetPacketHandler](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L87>)
 
 ```go
 func (r *NeonRelay) SetPacketHandler(handler func(packet NeonPacket, source net.UDPAddr) bool)
 ```
 
-SetPacketHandler sets a handler called for every packet that passes rate limiting, before default handling. Return true from the handler to consume the packet and skip default handling. Pass nil to remove the handler.
+SetPacketHandler sets a handler called for every packet that passes rate limiting, before the relay's default handling. Return true from it to consume the packet. Pass nil to remove it. Set it before StartAndRun.
 
 <a name="NeonRelay.Start"></a>
-### func \(\*NeonRelay\) [Start](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L105>)
+### func \(\*NeonRelay\) [Start](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L97>)
 
 ```go
 func (r *NeonRelay) Start() error
 ```
 
-Start initialises the relay without entering the processing loop.
-
-Call StartAndRun instead for typical use.
+Start starts the relay without running its loop. Use StartAndRun instead for typical use.
 
 <a name="NeonRelay.StartAndRun"></a>
-### func \(\*NeonRelay\) [StartAndRun](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L129>)
+### func \(\*NeonRelay\) [StartAndRun](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L123>)
 
 ```go
 func (r *NeonRelay) StartAndRun() error
 ```
 
-StartAndRun starts the relay and blocks in the processing loop until Stop is called.
+StartAndRun starts the relay and runs its loop until Stop is called.
 
 ```
 go relay.StartAndRun()
 ```
 
+<a name="NeonRelay.State"></a>
+### func \(\*NeonRelay\) [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L142>)
+
+```go
+func (r *NeonRelay) State() State
+```
+
+State returns the relay's lifecycle state.
+
 <a name="NeonRelay.Stop"></a>
-### func \(\*NeonRelay\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L118>)
+### func \(\*NeonRelay\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L108>)
 
 ```go
 func (r *NeonRelay) Stop() error
 ```
 
-Stop signals the relay to stop and closes the socket.
+Stop stops the relay and closes its socket.
 
 <a name="PacketHeader"></a>
-## type [PacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L77-L84>)
+## type [PacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L114-L121>)
 
 PacketHeader is the fixed 8\-byte little\-endian packet header.
 
@@ -1099,7 +1310,7 @@ type PacketHeader struct {
 ```
 
 <a name="NewPacketHeader"></a>
-### func [NewPacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L87>)
+### func [NewPacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L124>)
 
 ```go
 func NewPacketHeader(packetType uint8, sequence uint16, clientID, destinationID uint8) PacketHeader
@@ -1108,7 +1319,7 @@ func NewPacketHeader(packetType uint8, sequence uint16, clientID, destinationID 
 NewPacketHeader creates a header with the canonical magic and current version.
 
 <a name="UnmarshalPacketHeader"></a>
-### func [UnmarshalPacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L111>)
+### func [UnmarshalPacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L148>)
 
 ```go
 func UnmarshalPacketHeader(data []byte) (PacketHeader, error)
@@ -1117,7 +1328,7 @@ func UnmarshalPacketHeader(data []byte) (PacketHeader, error)
 UnmarshalPacketHeader parses a header from the first 8 bytes of data.
 
 <a name="PacketHeader.MarshalBinary"></a>
-### func \(PacketHeader\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L99>)
+### func \(PacketHeader\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L136>)
 
 ```go
 func (h PacketHeader) MarshalBinary() ([]byte, error)
@@ -1126,7 +1337,7 @@ func (h PacketHeader) MarshalBinary() ([]byte, error)
 MarshalBinary serialises the header to 8 bytes, little\-endian.
 
 <a name="PacketType"></a>
-## type [PacketType](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L35>)
+## type [PacketType](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L72>)
 
 PacketType identifies the kind of payload a packet carries.
 
@@ -1156,7 +1367,7 @@ const (
 ```
 
 <a name="PacketTypeFromByte"></a>
-### func [PacketTypeFromByte](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L55>)
+### func [PacketTypeFromByte](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L92>)
 
 ```go
 func PacketTypeFromByte(b byte) (PacketType, error)
@@ -1167,7 +1378,7 @@ PacketTypeFromByte returns the PacketType for wire byte b.
 Any value \>= 0x10 returns GamePacketType.
 
 <a name="PacketType.IsCorePacket"></a>
-### func \(PacketType\) [IsCorePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L70>)
+### func \(PacketType\) [IsCorePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L107>)
 
 ```go
 func (t PacketType) IsCorePacket() bool
@@ -1176,7 +1387,7 @@ func (t PacketType) IsCorePacket() bool
 IsCorePacket reports whether t is a protocol\-defined type, as opposed to GamePacketType.
 
 <a name="PacketTypeEntry"></a>
-## type [PacketTypeEntry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L262-L266>)
+## type [PacketTypeEntry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L314-L318>)
 
 PacketTypeEntry is a single entry in a PacketTypeRegistry.
 
@@ -1189,7 +1400,7 @@ type PacketTypeEntry struct {
 ```
 
 <a name="PacketTypeEntry.MarshalBinary"></a>
-### func \(PacketTypeEntry\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L268>)
+### func \(PacketTypeEntry\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L320>)
 
 ```go
 func (e PacketTypeEntry) MarshalBinary() ([]byte, error)
@@ -1198,7 +1409,7 @@ func (e PacketTypeEntry) MarshalBinary() ([]byte, error)
 
 
 <a name="PacketTypeRegistry"></a>
-## type [PacketTypeRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L309-L311>)
+## type [PacketTypeRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L373-L375>)
 
 PacketTypeRegistry is the payload for PacketTypeRegistryType.
 
@@ -1211,7 +1422,7 @@ type PacketTypeRegistry struct {
 ```
 
 <a name="UnmarshalPacketTypeRegistry"></a>
-### func [UnmarshalPacketTypeRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L326>)
+### func [UnmarshalPacketTypeRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L393>)
 
 ```go
 func UnmarshalPacketTypeRegistry(data []byte) (PacketTypeRegistry, error)
@@ -1220,7 +1431,7 @@ func UnmarshalPacketTypeRegistry(data []byte) (PacketTypeRegistry, error)
 
 
 <a name="PacketTypeRegistry.MarshalBinary"></a>
-### func \(PacketTypeRegistry\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L313>)
+### func \(PacketTypeRegistry\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L377>)
 
 ```go
 func (p PacketTypeRegistry) MarshalBinary() ([]byte, error)
@@ -1229,7 +1440,7 @@ func (p PacketTypeRegistry) MarshalBinary() ([]byte, error)
 
 
 <a name="Payload"></a>
-## type [Payload](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L130-L132>)
+## type [Payload](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L170-L172>)
 
 Payload is implemented by every packet payload type.
 
@@ -1240,7 +1451,7 @@ type Payload interface {
 ```
 
 <a name="Ping"></a>
-## type [Ping](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L375-L377>)
+## type [Ping](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L442-L444>)
 
 Ping is the payload for PingType.
 
@@ -1253,7 +1464,7 @@ type Ping struct {
 ```
 
 <a name="UnmarshalPing"></a>
-### func [UnmarshalPing](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L385>)
+### func [UnmarshalPing](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L452>)
 
 ```go
 func UnmarshalPing(data []byte) (Ping, error)
@@ -1262,7 +1473,7 @@ func UnmarshalPing(data []byte) (Ping, error)
 
 
 <a name="Ping.MarshalBinary"></a>
-### func \(Ping\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L379>)
+### func \(Ping\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L446>)
 
 ```go
 func (p Ping) MarshalBinary() ([]byte, error)
@@ -1271,7 +1482,7 @@ func (p Ping) MarshalBinary() ([]byte, error)
 
 
 <a name="Pong"></a>
-## type [Pong](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L395-L397>)
+## type [Pong](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L462-L464>)
 
 Pong is the payload for PongType.
 
@@ -1284,7 +1495,7 @@ type Pong struct {
 ```
 
 <a name="UnmarshalPong"></a>
-### func [UnmarshalPong](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L405>)
+### func [UnmarshalPong](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L472>)
 
 ```go
 func UnmarshalPong(data []byte) (Pong, error)
@@ -1293,7 +1504,7 @@ func UnmarshalPong(data []byte) (Pong, error)
 
 
 <a name="Pong.MarshalBinary"></a>
-### func \(Pong\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L399>)
+### func \(Pong\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L466>)
 
 ```go
 func (p Pong) MarshalBinary() ([]byte, error)
@@ -1302,7 +1513,7 @@ func (p Pong) MarshalBinary() ([]byte, error)
 
 
 <a name="ReconnectRequest"></a>
-## type [ReconnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L462-L466>)
+## type [ReconnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L532-L536>)
 
 ReconnectRequest is the payload for ReconnectRequestType.
 
@@ -1317,7 +1528,7 @@ type ReconnectRequest struct {
 ```
 
 <a name="UnmarshalReconnectRequest"></a>
-### func [UnmarshalReconnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L476>)
+### func [UnmarshalReconnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L546>)
 
 ```go
 func UnmarshalReconnectRequest(data []byte) (ReconnectRequest, error)
@@ -1326,7 +1537,7 @@ func UnmarshalReconnectRequest(data []byte) (ReconnectRequest, error)
 
 
 <a name="ReconnectRequest.MarshalBinary"></a>
-### func \(ReconnectRequest\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L468>)
+### func \(ReconnectRequest\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L538>)
 
 ```go
 func (p ReconnectRequest) MarshalBinary() ([]byte, error)
@@ -1334,112 +1545,8 @@ func (p ReconnectRequest) MarshalBinary() ([]byte, error)
 
 
 
-<a name="ReliablePacketManager"></a>
-## type [ReliablePacketManager](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L31-L44>)
-
-ReliablePacketManager provides opt\-in reliable delivery with retransmit and duplicate detection.
-
-Tracks outbound packets waiting for ACK, retransmits on timeout, and deduplicates inbound packets per sender using signed 16\-bit sequence arithmetic, correctly handling the 65535 \-\> 0 wrap\-around.
-
-Call ProcessRetransmissions periodically \(e.g. from the host processing loop\) to drive retransmit and failure logic.
-
-```
-mgr := qtineon.NewReliablePacketManager(socket, relayAddr, clientID, cfg)
-mgr.SendReliable(packet)
-
-// In the processing loop:
-mgr.ProcessRetransmissions()
-
-// On receiving an Ack:
-for _, seq := range ack.Sequences {
-	mgr.Acknowledge(seq)
-}
-```
-
-```go
-type ReliablePacketManager struct {
-    // contains filtered or unexported fields
-}
-```
-
-<a name="NewReliablePacketManager"></a>
-### func [NewReliablePacketManager](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L47>)
-
-```go
-func NewReliablePacketManager(socket *neonSocket, destination net.UDPAddr, clientID uint8, cfg *NeonConfig) *ReliablePacketManager
-```
-
-NewReliablePacketManager creates a ReliablePacketManager that sends to destination on behalf of clientID.
-
-<a name="ReliablePacketManager.Acknowledge"></a>
-### func \(\*ReliablePacketManager\) [Acknowledge](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L72>)
-
-```go
-func (m *ReliablePacketManager) Acknowledge(sequence uint16)
-```
-
-Acknowledge marks sequence as acknowledged, removing it from the retransmit queue.
-
-<a name="ReliablePacketManager.HasPending"></a>
-### func \(\*ReliablePacketManager\) [HasPending](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L145>)
-
-```go
-func (m *ReliablePacketManager) HasPending() bool
-```
-
-HasPending reports whether any packets are still awaiting acknowledgement.
-
-<a name="ReliablePacketManager.IsDuplicate"></a>
-### func \(\*ReliablePacketManager\) [IsDuplicate](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L122>)
-
-```go
-func (m *ReliablePacketManager) IsDuplicate(senderID uint8, sequence uint16) bool
-```
-
-IsDuplicate reports whether sequence from senderID is a duplicate.
-
-Uses signed 16\-bit subtraction to handle the 65535 \-\> 0 wrap\-around. Updates the last\-seen sequence for the sender on non\-duplicate packets.
-
-<a name="ReliablePacketManager.ProcessRetransmissions"></a>
-### func \(\*ReliablePacketManager\) [ProcessRetransmissions](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L79>)
-
-```go
-func (m *ReliablePacketManager) ProcessRetransmissions() error
-```
-
-ProcessRetransmissions checks all pending packets for timeout, retransmitting or failing as appropriate.
-
-<a name="ReliablePacketManager.SendAckFor"></a>
-### func \(\*ReliablePacketManager\) [SendAckFor](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L134>)
-
-```go
-func (m *ReliablePacketManager) SendAckFor(sequence uint16) error
-```
-
-SendAckFor sends an Ack for sequence.
-
-<a name="ReliablePacketManager.SendReliable"></a>
-### func \(\*ReliablePacketManager\) [SendReliable](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L60>)
-
-```go
-func (m *ReliablePacketManager) SendReliable(packet NeonPacket) error
-```
-
-SendReliable sends packet and tracks it for retransmission until ACKed.
-
-<a name="ReliablePacketManager.SetOnDeliveryFailed"></a>
-### func \(\*ReliablePacketManager\) [SetOnDeliveryFailed](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/reliable.go#L154>)
-
-```go
-func (m *ReliablePacketManager) SetOnDeliveryFailed(callback func(uint16))
-```
-
-SetOnDeliveryFailed sets a callback fired with the sequence number when delivery fails.
-
-The callback is invoked from the goroutine calling ProcessRetransmissions.
-
 <a name="SessionConfig"></a>
-## type [SessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L236-L240>)
+## type [SessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L288-L292>)
 
 SessionConfig is the payload for SessionConfigType.
 
@@ -1454,7 +1561,7 @@ type SessionConfig struct {
 ```
 
 <a name="UnmarshalSessionConfig"></a>
-### func [UnmarshalSessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L250>)
+### func [UnmarshalSessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L302>)
 
 ```go
 func UnmarshalSessionConfig(data []byte) (SessionConfig, error)
@@ -1463,10 +1570,1650 @@ func UnmarshalSessionConfig(data []byte) (SessionConfig, error)
 
 
 <a name="SessionConfig.MarshalBinary"></a>
-### func \(SessionConfig\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L242>)
+### func \(SessionConfig\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L294>)
 
 ```go
 func (p SessionConfig) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="State"></a>
+## type [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/lifecycle.go#L9>)
+
+State is the lifecycle state of a NeonRelay, NeonHost or NeonClient.
+
+```go
+type State uint8
+```
+
+<a name="StateCreated"></a>
+
+```go
+const (
+    StateCreated State = iota
+    StateStarting
+    StateRunning
+    StateStopping
+    StateStopped
+    StateFailed
+)
+```
+
+<a name="State.String"></a>
+### func \(State\) [String](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/lifecycle.go#L20>)
+
+```go
+func (s State) String() string
+```
+
+
+
+# qtineon
+
+```go
+import "github.com/Quiet-Terminal-Interactive/QTINeon/go/v2"
+```
+
+Package qtineon is a minimal, game\-agnostic, relay\-based UDP multiplayer protocol library.
+
+Clients never communicate directly. The relay routes packets by destination ID in the packet header, keeping NAT traversal trivial and host addresses private. The host is just another participant; it has no special network position, only a special protocol role.
+
+### Quick start
+
+Run a relay:
+
+```
+relay, err := qtineon.NewRelay("0.0.0.0", qtineon.DefaultConfig())
+if err != nil {
+	log.Fatal(err)
+}
+go relay.StartAndRun()
+```
+
+Start a host:
+
+```
+host, err := qtineon.NewHost(42, "relay.example.com:7777", qtineon.DefaultConfig())
+if err != nil {
+	log.Fatal(err)
+}
+host.SetClientConnectCallback(func(id uint8, name string, sessionID int32) {
+	log.Printf("%s joined as %d", name, id)
+})
+go host.StartAndRun()
+```
+
+Connect a client:
+
+```
+client, err := qtineon.NewClient("player1", qtineon.DefaultConfig())
+if err != nil {
+	log.Fatal(err)
+}
+client.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte, seq uint16) {
+	// handle game packets
+})
+if client.Connect(42, "relay.example.com:7777") {
+	go client.Run()
+}
+```
+
+Send a game packet \(types 0x10\-0xFF\) to everyone in the session:
+
+```
+client.SendPacket(encodePosition(x, y, z), 0x10, 0) // 0 = broadcast
+```
+
+Send one that is resent until the receiver acknowledges it:
+
+```
+host.SendReliablePacket(data, 0x11, clientID)
+// on the receiving client, inside the game packet callback:
+if first, _ := client.AcknowledgePacket(sender, seq); first {
+	apply(payload)
+}
+```
+
+See PROTOCOL.md, ARCHITECTURE.md and CONFIGURATION.md in the repository root for the wire format, topology, and configuration reference shared by every language implementation.
+
+## Index
+
+- [Constants](<#constants>)
+- [func IsValidName\(name string\) bool](<#IsValidName>)
+- [type Ack](<#Ack>)
+  - [func UnmarshalAck\(data \[\]byte\) \(Ack, error\)](<#UnmarshalAck>)
+  - [func \(p Ack\) MarshalBinary\(\) \(\[\]byte, error\)](<#Ack.MarshalBinary>)
+- [type ClientInfo](<#ClientInfo>)
+- [type ConnectAccept](<#ConnectAccept>)
+  - [func UnmarshalConnectAccept\(data \[\]byte\) \(ConnectAccept, error\)](<#UnmarshalConnectAccept>)
+  - [func \(p ConnectAccept\) MarshalBinary\(\) \(\[\]byte, error\)](<#ConnectAccept.MarshalBinary>)
+- [type ConnectDeny](<#ConnectDeny>)
+  - [func UnmarshalConnectDeny\(data \[\]byte\) \(ConnectDeny, error\)](<#UnmarshalConnectDeny>)
+  - [func \(p ConnectDeny\) MarshalBinary\(\) \(\[\]byte, error\)](<#ConnectDeny.MarshalBinary>)
+- [type ConnectRequest](<#ConnectRequest>)
+  - [func UnmarshalConnectRequest\(data \[\]byte\) \(ConnectRequest, error\)](<#UnmarshalConnectRequest>)
+  - [func \(p ConnectRequest\) MarshalBinary\(\) \(\[\]byte, error\)](<#ConnectRequest.MarshalBinary>)
+- [type DisconnectNotice](<#DisconnectNotice>)
+  - [func UnmarshalDisconnectNotice\(data \[\]byte\) \(DisconnectNotice, error\)](<#UnmarshalDisconnectNotice>)
+  - [func \(p DisconnectNotice\) MarshalBinary\(\) \(\[\]byte, error\)](<#DisconnectNotice.MarshalBinary>)
+- [type DtlsConfig](<#DtlsConfig>)
+  - [func FromKeyStore\(certFile, keyFile string\) \(\*DtlsConfig, error\)](<#FromKeyStore>)
+  - [func InsecureTrustAll\(\) \*DtlsConfig](<#InsecureTrustAll>)
+  - [func WithTrustStore\(caFile string\) \(\*DtlsConfig, error\)](<#WithTrustStore>)
+- [type GamePacket](<#GamePacket>)
+  - [func UnmarshalGamePacket\(data \[\]byte\) \(GamePacket, error\)](<#UnmarshalGamePacket>)
+  - [func \(p GamePacket\) MarshalBinary\(\) \(\[\]byte, error\)](<#GamePacket.MarshalBinary>)
+- [type GamePacketDescriptor](<#GamePacketDescriptor>)
+- [type GamePacketHandler](<#GamePacketHandler>)
+- [type GamePacketRegistry](<#GamePacketRegistry>)
+  - [func NewGamePacketRegistry\(\) \*GamePacketRegistry](<#NewGamePacketRegistry>)
+  - [func \(r \*GamePacketRegistry\) BuildRegistry\(\) PacketTypeRegistry](<#GamePacketRegistry.BuildRegistry>)
+  - [func \(r \*GamePacketRegistry\) Descriptors\(\) \[\]GamePacketDescriptor](<#GamePacketRegistry.Descriptors>)
+  - [func \(r \*GamePacketRegistry\) IsEmpty\(\) bool](<#GamePacketRegistry.IsEmpty>)
+  - [func \(r \*GamePacketRegistry\) Register\(packetID uint8, name, description string\) error](<#GamePacketRegistry.Register>)
+- [type HostRegister](<#HostRegister>)
+  - [func UnmarshalHostRegister\(data \[\]byte\) \(HostRegister, error\)](<#UnmarshalHostRegister>)
+  - [func \(p HostRegister\) MarshalBinary\(\) \(\[\]byte, error\)](<#HostRegister.MarshalBinary>)
+- [type NeonClient](<#NeonClient>)
+  - [func NewClient\(name string, config \*NeonConfig\) \(\*NeonClient, error\)](<#NewClient>)
+  - [func \(c \*NeonClient\) AcknowledgePacket\(senderID uint8, sequence uint16\) \(bool, error\)](<#NeonClient.AcknowledgePacket>)
+  - [func \(c \*NeonClient\) ClientID\(\) \(uint8, bool\)](<#NeonClient.ClientID>)
+  - [func \(c \*NeonClient\) Close\(\) error](<#NeonClient.Close>)
+  - [func \(c \*NeonClient\) Connect\(sessionID int32, relayAddress string\) bool](<#NeonClient.Connect>)
+  - [func \(c \*NeonClient\) IsRunning\(\) bool](<#NeonClient.IsRunning>)
+  - [func \(c \*NeonClient\) LocalAddress\(\) \*net.UDPAddr](<#NeonClient.LocalAddress>)
+  - [func \(c \*NeonClient\) ProcessPackets\(\)](<#NeonClient.ProcessPackets>)
+  - [func \(c \*NeonClient\) Reconnect\(maxAttempts int\) bool](<#NeonClient.Reconnect>)
+  - [func \(c \*NeonClient\) Run\(\)](<#NeonClient.Run>)
+  - [func \(c \*NeonClient\) SendPacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonClient.SendPacket>)
+  - [func \(c \*NeonClient\) SendReliablePacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonClient.SendReliablePacket>)
+  - [func \(c \*NeonClient\) SessionConfig\(\) \(SessionConfig, bool\)](<#NeonClient.SessionConfig>)
+  - [func \(c \*NeonClient\) SetDeliveryFailedCallback\(callback func\(sequence uint16\)\)](<#NeonClient.SetDeliveryFailedCallback>)
+  - [func \(c \*NeonClient\) SetDisconnectCallback\(callback func\(clientID uint8\)\)](<#NeonClient.SetDisconnectCallback>)
+  - [func \(c \*NeonClient\) SetPacketTypeRegistryCallback\(callback func\(PacketTypeRegistry\)\)](<#NeonClient.SetPacketTypeRegistryCallback>)
+  - [func \(c \*NeonClient\) SetPongCallback\(callback func\(Pong\)\)](<#NeonClient.SetPongCallback>)
+  - [func \(c \*NeonClient\) SetSessionConfigCallback\(callback func\(SessionConfig\)\)](<#NeonClient.SetSessionConfigCallback>)
+  - [func \(c \*NeonClient\) SetUnhandledPacketCallback\(callback GamePacketHandler\)](<#NeonClient.SetUnhandledPacketCallback>)
+  - [func \(c \*NeonClient\) State\(\) State](<#NeonClient.State>)
+  - [func \(c \*NeonClient\) Stop\(\) error](<#NeonClient.Stop>)
+- [type NeonConfig](<#NeonConfig>)
+  - [func DefaultConfig\(\) \*NeonConfig](<#DefaultConfig>)
+  - [func \(c \*NeonConfig\) IsDTLSEnabled\(\) bool](<#NeonConfig.IsDTLSEnabled>)
+  - [func \(c \*NeonConfig\) Validate\(\) error](<#NeonConfig.Validate>)
+- [type NeonHost](<#NeonHost>)
+  - [func NewHost\(sessionID int32, relayAddress string, config \*NeonConfig\) \(\*NeonHost, error\)](<#NewHost>)
+  - [func \(h \*NeonHost\) AcknowledgePacket\(senderID uint8, sequence uint16\) \(bool, error\)](<#NeonHost.AcknowledgePacket>)
+  - [func \(h \*NeonHost\) Close\(\) error](<#NeonHost.Close>)
+  - [func \(h \*NeonHost\) ConnectedClients\(\) \[\]ClientInfo](<#NeonHost.ConnectedClients>)
+  - [func \(h \*NeonHost\) IsRunning\(\) bool](<#NeonHost.IsRunning>)
+  - [func \(h \*NeonHost\) LocalAddress\(\) \*net.UDPAddr](<#NeonHost.LocalAddress>)
+  - [func \(h \*NeonHost\) SendPacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonHost.SendPacket>)
+  - [func \(h \*NeonHost\) SendReliablePacket\(payload \[\]byte, packetType uint8, destID uint8\) \(uint16, error\)](<#NeonHost.SendReliablePacket>)
+  - [func \(h \*NeonHost\) SessionID\(\) int32](<#NeonHost.SessionID>)
+  - [func \(h \*NeonHost\) SetClientConnectCallback\(callback func\(clientID uint8, name string, sessionID int32\)\)](<#NeonHost.SetClientConnectCallback>)
+  - [func \(h \*NeonHost\) SetClientDenyCallback\(callback func\(name, reason string\)\)](<#NeonHost.SetClientDenyCallback>)
+  - [func \(h \*NeonHost\) SetClientDisconnectCallback\(callback func\(clientID uint8\)\)](<#NeonHost.SetClientDisconnectCallback>)
+  - [func \(h \*NeonHost\) SetDeliveryFailedCallback\(callback func\(sequence uint16\)\)](<#NeonHost.SetDeliveryFailedCallback>)
+  - [func \(h \*NeonHost\) SetGamePacketRegistry\(registry \*GamePacketRegistry\)](<#NeonHost.SetGamePacketRegistry>)
+  - [func \(h \*NeonHost\) SetPingReceivedCallback\(callback func\(clientID uint8\)\)](<#NeonHost.SetPingReceivedCallback>)
+  - [func \(h \*NeonHost\) SetUnhandledPacketCallback\(callback GamePacketHandler\)](<#NeonHost.SetUnhandledPacketCallback>)
+  - [func \(h \*NeonHost\) Start\(\) error](<#NeonHost.Start>)
+  - [func \(h \*NeonHost\) StartAndRun\(\) error](<#NeonHost.StartAndRun>)
+  - [func \(h \*NeonHost\) State\(\) State](<#NeonHost.State>)
+  - [func \(h \*NeonHost\) Stop\(\) error](<#NeonHost.Stop>)
+- [type NeonPacket](<#NeonPacket>)
+  - [func NeonPacketFromBytes\(data \[\]byte\) \(NeonPacket, error\)](<#NeonPacketFromBytes>)
+  - [func NewNeonPacket\(packetType PacketType, sequence uint16, clientID, destID uint8, payload Payload\) NeonPacket](<#NewNeonPacket>)
+  - [func \(p NeonPacket\) ToBytes\(\) \(\[\]byte, error\)](<#NeonPacket.ToBytes>)
+- [type NeonRelay](<#NeonRelay>)
+  - [func NewRelay\(bindAddress string, config \*NeonConfig\) \(\*NeonRelay, error\)](<#NewRelay>)
+  - [func \(r \*NeonRelay\) Close\(\) error](<#NeonRelay.Close>)
+  - [func \(r \*NeonRelay\) IsRunning\(\) bool](<#NeonRelay.IsRunning>)
+  - [func \(r \*NeonRelay\) LocalAddress\(\) \*net.UDPAddr](<#NeonRelay.LocalAddress>)
+  - [func \(r \*NeonRelay\) Send\(packet NeonPacket, dest net.UDPAddr\) error](<#NeonRelay.Send>)
+  - [func \(r \*NeonRelay\) SetPacketHandler\(handler func\(packet NeonPacket, source net.UDPAddr\) bool\)](<#NeonRelay.SetPacketHandler>)
+  - [func \(r \*NeonRelay\) Start\(\) error](<#NeonRelay.Start>)
+  - [func \(r \*NeonRelay\) StartAndRun\(\) error](<#NeonRelay.StartAndRun>)
+  - [func \(r \*NeonRelay\) State\(\) State](<#NeonRelay.State>)
+  - [func \(r \*NeonRelay\) Stop\(\) error](<#NeonRelay.Stop>)
+- [type PacketHeader](<#PacketHeader>)
+  - [func NewPacketHeader\(packetType uint8, sequence uint16, clientID, destinationID uint8\) PacketHeader](<#NewPacketHeader>)
+  - [func UnmarshalPacketHeader\(data \[\]byte\) \(PacketHeader, error\)](<#UnmarshalPacketHeader>)
+  - [func \(h PacketHeader\) MarshalBinary\(\) \(\[\]byte, error\)](<#PacketHeader.MarshalBinary>)
+- [type PacketType](<#PacketType>)
+  - [func PacketTypeFromByte\(b byte\) \(PacketType, error\)](<#PacketTypeFromByte>)
+  - [func \(t PacketType\) IsCorePacket\(\) bool](<#PacketType.IsCorePacket>)
+- [type PacketTypeEntry](<#PacketTypeEntry>)
+  - [func \(e PacketTypeEntry\) MarshalBinary\(\) \(\[\]byte, error\)](<#PacketTypeEntry.MarshalBinary>)
+- [type PacketTypeRegistry](<#PacketTypeRegistry>)
+  - [func UnmarshalPacketTypeRegistry\(data \[\]byte\) \(PacketTypeRegistry, error\)](<#UnmarshalPacketTypeRegistry>)
+  - [func \(p PacketTypeRegistry\) MarshalBinary\(\) \(\[\]byte, error\)](<#PacketTypeRegistry.MarshalBinary>)
+- [type Payload](<#Payload>)
+- [type Ping](<#Ping>)
+  - [func UnmarshalPing\(data \[\]byte\) \(Ping, error\)](<#UnmarshalPing>)
+  - [func \(p Ping\) MarshalBinary\(\) \(\[\]byte, error\)](<#Ping.MarshalBinary>)
+- [type Pong](<#Pong>)
+  - [func UnmarshalPong\(data \[\]byte\) \(Pong, error\)](<#UnmarshalPong>)
+  - [func \(p Pong\) MarshalBinary\(\) \(\[\]byte, error\)](<#Pong.MarshalBinary>)
+- [type ReconnectRequest](<#ReconnectRequest>)
+  - [func UnmarshalReconnectRequest\(data \[\]byte\) \(ReconnectRequest, error\)](<#UnmarshalReconnectRequest>)
+  - [func \(p ReconnectRequest\) MarshalBinary\(\) \(\[\]byte, error\)](<#ReconnectRequest.MarshalBinary>)
+- [type SessionConfig](<#SessionConfig>)
+  - [func UnmarshalSessionConfig\(data \[\]byte\) \(SessionConfig, error\)](<#UnmarshalSessionConfig>)
+  - [func \(p SessionConfig\) MarshalBinary\(\) \(\[\]byte, error\)](<#SessionConfig.MarshalBinary>)
+- [type State](<#State>)
+  - [func \(s State\) String\(\) string](<#State.String>)
+
+
+## Constants
+
+<a name="MaxNameLength"></a>
+
+```go
+const (
+    // MaxNameLength is the maximum UTF-8 byte length of a player name or packet type name.
+    MaxNameLength = 64
+    // MaxReasonLength is the maximum UTF-8 byte length of a ConnectDeny reason.
+    MaxReasonLength = 256
+    // MaxDescriptionLength is the maximum UTF-8 byte length of a packet type description.
+    MaxDescriptionLength = 255
+    // MaxEntryCount is the maximum number of PacketTypeRegistry entries, and of Ack sequences.
+    MaxEntryCount = 100
+)
+```
+
+<a name="DuplicateWindow"></a>DuplicateWindow is how many sequence numbers are remembered per sender to detect duplicates.
+
+```go
+const DuplicateWindow = 1024
+```
+
+<a name="HeaderSize"></a>HeaderSize is the fixed byte length of every packet header.
+
+```go
+const HeaderSize = 8
+```
+
+<a name="LibraryVersion"></a>LibraryVersion is the version of this QTI Neon implementation.
+
+```go
+const LibraryVersion = "2.0.0"
+```
+
+<a name="MAGIC"></a>MAGIC is the wire magic bytes 0x4E 0x45 \("NE"\).
+
+```go
+const MAGIC uint16 = 0x4E45
+```
+
+<a name="VERSION"></a>VERSION is the current protocol version byte.
+
+```go
+const VERSION uint8 = 0x01
+```
+
+<a name="IsValidName"></a>
+## func [IsValidName](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L33>)
+
+```go
+func IsValidName(name string) bool
+```
+
+IsValidName reports whether name is acceptable as a player name: 1\-64 UTF\-8 bytes, valid UTF\-8, no control characters \(below U\+0020, or U\+007F\) and no leading or trailing space.
+
+<a name="Ack"></a>
+## type [Ack](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L495-L497>)
+
+Ack is the payload for AckType.
+
+Acknowledges one or more reliably\-delivered packets by sequence number.
+
+```go
+type Ack struct {
+    Sequences []uint16
+}
+```
+
+<a name="UnmarshalAck"></a>
+### func [UnmarshalAck](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L511>)
+
+```go
+func UnmarshalAck(data []byte) (Ack, error)
+```
+
+
+
+<a name="Ack.MarshalBinary"></a>
+### func \(Ack\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L499>)
+
+```go
+func (p Ack) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="ClientInfo"></a>
+## type [ClientInfo](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L541-L544>)
+
+ClientInfo is one connected client, as returned by ConnectedClients.
+
+```go
+type ClientInfo struct {
+    ID   uint8
+    Name string
+}
+```
+
+<a name="ConnectAccept"></a>
+## type [ConnectAccept](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L224-L228>)
+
+ConnectAccept is the payload for ConnectAcceptType.
+
+Sent by the host to confirm a connection and assign a client ID and token. Also sent by the relay to the host on successful HOST\_REGISTER \(ClientID == 1\).
+
+```go
+type ConnectAccept struct {
+    ClientID  uint8
+    SessionID int32
+    Token     uint64
+}
+```
+
+<a name="UnmarshalConnectAccept"></a>
+### func [UnmarshalConnectAccept](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L238>)
+
+```go
+func UnmarshalConnectAccept(data []byte) (ConnectAccept, error)
+```
+
+
+
+<a name="ConnectAccept.MarshalBinary"></a>
+### func \(ConnectAccept\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L230>)
+
+```go
+func (p ConnectAccept) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="ConnectDeny"></a>
+## type [ConnectDeny](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L252-L254>)
+
+ConnectDeny is the payload for ConnectDenyType.
+
+Sent when a connection or reconnect request is rejected.
+
+```go
+type ConnectDeny struct {
+    Reason string
+}
+```
+
+<a name="UnmarshalConnectDeny"></a>
+### func [UnmarshalConnectDeny](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L267>)
+
+```go
+func UnmarshalConnectDeny(data []byte) (ConnectDeny, error)
+```
+
+
+
+<a name="ConnectDeny.MarshalBinary"></a>
+### func \(ConnectDeny\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L256>)
+
+```go
+func (p ConnectDeny) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="ConnectRequest"></a>
+## type [ConnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L177-L182>)
+
+ConnectRequest is the payload for ConnectRequestType.
+
+Sent by a client to request joining a session.
+
+```go
+type ConnectRequest struct {
+    ClientVersion uint8
+    Name          string
+    SessionID     int32
+    GameID        int32
+}
+```
+
+<a name="UnmarshalConnectRequest"></a>
+### func [UnmarshalConnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L199>)
+
+```go
+func UnmarshalConnectRequest(data []byte) (ConnectRequest, error)
+```
+
+
+
+<a name="ConnectRequest.MarshalBinary"></a>
+### func \(ConnectRequest\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L184>)
+
+```go
+func (p ConnectRequest) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="DisconnectNotice"></a>
+## type [DisconnectNotice](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L482>)
+
+DisconnectNotice is the payload for DisconnectNoticeType.
+
+Empty payload; the sender is identified by the header ClientID.
+
+```go
+type DisconnectNotice struct{}
+```
+
+<a name="UnmarshalDisconnectNotice"></a>
+### func [UnmarshalDisconnectNotice](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L488>)
+
+```go
+func UnmarshalDisconnectNotice(data []byte) (DisconnectNotice, error)
+```
+
+
+
+<a name="DisconnectNotice.MarshalBinary"></a>
+### func \(DisconnectNotice\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L484>)
+
+```go
+func (p DisconnectNotice) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="DtlsConfig"></a>
+## type [DtlsConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L26-L30>)
+
+DtlsConfig holds DTLS 1.2 settings for a NeonRelay \(server\-side, certificate \+ key\) or a NeonHost/NeonClient \(client\-side, trust store\).
+
+Relay\-terminated: each peer performs its own handshake with the relay. Encryption is transparent to game code once established.
+
+```go
+type DtlsConfig struct {
+    // contains filtered or unexported fields
+}
+```
+
+<a name="FromKeyStore"></a>
+### func [FromKeyStore](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L33>)
+
+```go
+func FromKeyStore(certFile, keyFile string) (*DtlsConfig, error)
+```
+
+FromKeyStore builds a server\-side DtlsConfig from a PEM certificate and private key file. Used by the relay.
+
+<a name="InsecureTrustAll"></a>
+### func [InsecureTrustAll](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L67>)
+
+```go
+func InsecureTrustAll() *DtlsConfig
+```
+
+InsecureTrustAll builds a client\-side DtlsConfig that accepts any certificate presented by the relay.
+
+For development and testing only; it accepts any certificate. For production, use WithTrustStore.
+
+<a name="WithTrustStore"></a>
+### func [WithTrustStore](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/dtls.go#L46>)
+
+```go
+func WithTrustStore(caFile string) (*DtlsConfig, error)
+```
+
+WithTrustStore builds a client\-side DtlsConfig that trusts the PEM CA certificates in caFile. Used by hosts and clients: the relay's certificate must chain to one of them and match the relay host name or IP address.
+
+<a name="GamePacket"></a>
+## type [GamePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L560-L562>)
+
+GamePacket is the payload for any GamePacketType \(type byte \>= 0x10\).
+
+The payload is opaque raw bytes; interpretation is entirely application\-defined.
+
+```go
+type GamePacket struct {
+    RawPayload []byte
+}
+```
+
+<a name="UnmarshalGamePacket"></a>
+### func [UnmarshalGamePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L568>)
+
+```go
+func UnmarshalGamePacket(data []byte) (GamePacket, error)
+```
+
+
+
+<a name="GamePacket.MarshalBinary"></a>
+### func \(GamePacket\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L564>)
+
+```go
+func (p GamePacket) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="GamePacketDescriptor"></a>
+## type [GamePacketDescriptor](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L10-L17>)
+
+GamePacketDescriptor describes one registered game packet type.
+
+```go
+type GamePacketDescriptor struct {
+    // PacketID is the wire type byte, 0x10-0xFF.
+    PacketID uint8
+    // Name is a short name.
+    Name string
+    // Description is a description for debugging and tooling.
+    Description string
+}
+```
+
+<a name="GamePacketHandler"></a>
+## type [GamePacketHandler](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L18>)
+
+GamePacketHandler receives a game packet \(type \>= 0x10\): its type, the sender's client ID, the payload, and the sender's sequence number \(pass it to AcknowledgePacket when the sender used SendReliablePacket\).
+
+```go
+type GamePacketHandler func(packetType, sender uint8, payload []byte, sequence uint16)
+```
+
+<a name="GamePacketRegistry"></a>
+## type [GamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L24-L27>)
+
+GamePacketRegistry holds application\-defined game packet types, advertised to clients in a PACKET\_TYPE\_REGISTRY packet. Safe for concurrent use.
+
+```
+registry := qtineon.NewGamePacketRegistry()
+registry.Register(0x10, "POSITION", "Player position update")
+host.SetGamePacketRegistry(registry)
+```
+
+```go
+type GamePacketRegistry struct {
+    // contains filtered or unexported fields
+}
+```
+
+<a name="NewGamePacketRegistry"></a>
+### func [NewGamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L30>)
+
+```go
+func NewGamePacketRegistry() *GamePacketRegistry
+```
+
+NewGamePacketRegistry creates an empty GamePacketRegistry.
+
+<a name="GamePacketRegistry.BuildRegistry"></a>
+### func \(\*GamePacketRegistry\) [BuildRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L73>)
+
+```go
+func (r *GamePacketRegistry) BuildRegistry() PacketTypeRegistry
+```
+
+BuildRegistry builds the PACKET\_TYPE\_REGISTRY payload from the registered types.
+
+<a name="GamePacketRegistry.Descriptors"></a>
+### func \(\*GamePacketRegistry\) [Descriptors](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L66>)
+
+```go
+func (r *GamePacketRegistry) Descriptors() []GamePacketDescriptor
+```
+
+Descriptors returns a snapshot of the registered types in registration order.
+
+<a name="GamePacketRegistry.IsEmpty"></a>
+### func \(\*GamePacketRegistry\) [IsEmpty](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L84>)
+
+```go
+func (r *GamePacketRegistry) IsEmpty() bool
+```
+
+IsEmpty reports whether no types have been registered.
+
+<a name="GamePacketRegistry.Register"></a>
+### func \(\*GamePacketRegistry\) [Register](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/registry.go#L35>)
+
+```go
+func (r *GamePacketRegistry) Register(packetID uint8, name, description string) error
+```
+
+Register adds a game packet type. It returns an error if packetID is below 0x10 or already registered, name is over 64 UTF\-8 bytes, description is over 255 UTF\-8 bytes, or 100 types are already registered.
+
+<a name="HostRegister"></a>
+## type [HostRegister](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L417-L420>)
+
+HostRegister is the payload for HostRegisterType.
+
+Sent by the host to register a new session with the relay.
+
+```go
+type HostRegister struct {
+    SessionID int32
+    HostToken uint64
+}
+```
+
+<a name="UnmarshalHostRegister"></a>
+### func [UnmarshalHostRegister](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L429>)
+
+```go
+func UnmarshalHostRegister(data []byte) (HostRegister, error)
+```
+
+
+
+<a name="HostRegister.MarshalBinary"></a>
+### func \(HostRegister\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L422>)
+
+```go
+func (p HostRegister) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="NeonClient"></a>
+## type [NeonClient](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L28-L56>)
+
+NeonClient is a relay\-connected client for the Neon multiplayer protocol.
+
+Call Connect to join a session, then drive the client with Run on a dedicated goroutine \(or call ProcessPackets from your own loop\). The client pings the host periodically, acknowledges SESSION\_CONFIG, and can rejoin with Reconnect using the token it was issued. Its behaviour is the same in every QTI Neon implementation; see ARCHITECTURE.md.
+
+```
+client, err := qtineon.NewClient("player1", qtineon.DefaultConfig())
+client.SetUnhandledPacketCallback(func(t, from uint8, payload []byte, seq uint16) { ... })
+if client.Connect(42, "relay.example.com:7777") {
+	go client.Run()
+}
+```
+
+```go
+type NeonClient struct {
+    // contains filtered or unexported fields
+}
+```
+
+<a name="NewClient"></a>
+### func [NewClient](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L59>)
+
+```go
+func NewClient(name string, config *NeonConfig) (*NeonClient, error)
+```
+
+NewClient creates a client. name is the player name: 1\-64 UTF\-8 bytes, no control characters, no leading or trailing space \(see IsValidName\). A nil config uses DefaultConfig.
+
+<a name="NeonClient.AcknowledgePacket"></a>
+### func \(\*NeonClient\) [AcknowledgePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L418>)
+
+```go
+func (c *NeonClient) AcknowledgePacket(senderID uint8, sequence uint16) (bool, error)
+```
+
+AcknowledgePacket acknowledges a packet received from senderID, so a sender using SendReliablePacket stops resending it. It reports true the first time this packet is acknowledged and false for a duplicate.
+
+<a name="NeonClient.ClientID"></a>
+### func \(\*NeonClient\) [ClientID](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L450>)
+
+```go
+func (c *NeonClient) ClientID() (uint8, bool)
+```
+
+ClientID returns the client ID assigned by the host, and false before the first successful connect.
+
+<a name="NeonClient.Close"></a>
+### func \(\*NeonClient\) [Close](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L213>)
+
+```go
+func (c *NeonClient) Close() error
+```
+
+Close stops the client if it is running, otherwise just closes its socket.
+
+<a name="NeonClient.Connect"></a>
+### func \(\*NeonClient\) [Connect](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L130>)
+
+```go
+func (c *NeonClient) Connect(sessionID int32, relayAddress string) bool
+```
+
+Connect joins sessionID through relayAddress \("host:port"\). It blocks until the host accepts or denies the request, or ClientConnectionTimeoutMs passes, and reports whether the client joined.
+
+<a name="NeonClient.IsRunning"></a>
+### func \(\*NeonClient\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L444>)
+
+```go
+func (c *NeonClient) IsRunning() bool
+```
+
+IsRunning reports whether the client is in the RUNNING state.
+
+<a name="NeonClient.LocalAddress"></a>
+### func \(\*NeonClient\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L467>)
+
+```go
+func (c *NeonClient) LocalAddress() *net.UDPAddr
+```
+
+LocalAddress returns the local address of the client's socket.
+
+<a name="NeonClient.ProcessPackets"></a>
+### func \(\*NeonClient\) [ProcessPackets](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L230>)
+
+```go
+func (c *NeonClient) ProcessPackets()
+```
+
+ProcessPackets handles every waiting packet, then sends the periodic ping and any due reliable resends. Call it from your own loop instead of Run if you prefer.
+
+<a name="NeonClient.Reconnect"></a>
+### func \(\*NeonClient\) [Reconnect](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L318>)
+
+```go
+func (c *NeonClient) Reconnect(maxAttempts int) bool
+```
+
+Reconnect rejoins the session using the stored token, for example after a network change or after Stop. Attempts are spaced by an exponential backoff starting at ClientInitialReconnectDelayMs; maxAttempts of 0 or less uses ClientMaxReconnectAttempts. A denial ends the attempts immediately. On success the client is running again; call Run again if its loop had exited. It reports whether the client rejoined.
+
+<a name="NeonClient.Run"></a>
+### func \(\*NeonClient\) [Run](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L221>)
+
+```go
+func (c *NeonClient) Run()
+```
+
+Run runs the client loop until the client stops. Intended to run on a dedicated goroutine.
+
+<a name="NeonClient.SendPacket"></a>
+### func \(\*NeonClient\) [SendPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L393>)
+
+```go
+func (c *NeonClient) SendPacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
+```
+
+SendPacket sends a game packet of packetType \(0x10\-0xFF\) to destID: 0 broadcasts to the whole session, 1 is the host, 2\-254 a client. Once SESSION\_CONFIG has arrived the payload must be at most its MaxPacketSize. It returns the packet's sequence number.
+
+<a name="NeonClient.SendReliablePacket"></a>
+### func \(\*NeonClient\) [SendReliablePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L402>)
+
+```go
+func (c *NeonClient) SendReliablePacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
+```
+
+SendReliablePacket sends a game packet to one peer \(1 is the host, 2\-254 a client\) and resends it until that peer acknowledges it with AcknowledgePacket. If it is never acknowledged, the delivery failed callback fires. It returns the packet's sequence number.
+
+<a name="NeonClient.SessionConfig"></a>
+### func \(\*NeonClient\) [SessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L459>)
+
+```go
+func (c *NeonClient) SessionConfig() (SessionConfig, bool)
+```
+
+SessionConfig returns the last SESSION\_CONFIG received, and false if none has arrived yet.
+
+<a name="NeonClient.SetDeliveryFailedCallback"></a>
+### func \(\*NeonClient\) [SetDeliveryFailedCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L123>)
+
+```go
+func (c *NeonClient) SetDeliveryFailedCallback(callback func(sequence uint16))
+```
+
+SetDeliveryFailedCallback sets the callback fired with the sequence number of a reliable packet that was never acknowledged.
+
+<a name="NeonClient.SetDisconnectCallback"></a>
+### func \(\*NeonClient\) [SetDisconnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L116>)
+
+```go
+func (c *NeonClient) SetDisconnectCallback(callback func(clientID uint8))
+```
+
+SetDisconnectCallback sets the callback fired with the client ID of a peer that disconnected; 1 means the host left and the session ended.
+
+<a name="NeonClient.SetPacketTypeRegistryCallback"></a>
+### func \(\*NeonClient\) [SetPacketTypeRegistryCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L102>)
+
+```go
+func (c *NeonClient) SetPacketTypeRegistryCallback(callback func(PacketTypeRegistry))
+```
+
+SetPacketTypeRegistryCallback sets the callback fired with the host's game packet type registry.
+
+<a name="NeonClient.SetPongCallback"></a>
+### func \(\*NeonClient\) [SetPongCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L88>)
+
+```go
+func (c *NeonClient) SetPongCallback(callback func(Pong))
+```
+
+SetPongCallback sets the callback fired with every Pong received.
+
+<a name="NeonClient.SetSessionConfigCallback"></a>
+### func \(\*NeonClient\) [SetSessionConfigCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L95>)
+
+```go
+func (c *NeonClient) SetSessionConfigCallback(callback func(SessionConfig))
+```
+
+SetSessionConfigCallback sets the callback fired with the session parameters when the host sends SESSION\_CONFIG \(after it is ACKed\).
+
+<a name="NeonClient.SetUnhandledPacketCallback"></a>
+### func \(\*NeonClient\) [SetUnhandledPacketCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L109>)
+
+```go
+func (c *NeonClient) SetUnhandledPacketCallback(callback GamePacketHandler)
+```
+
+SetUnhandledPacketCallback sets the callback fired for every game packet addressed to this client.
+
+<a name="NeonClient.State"></a>
+### func \(\*NeonClient\) [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L447>)
+
+```go
+func (c *NeonClient) State() State
+```
+
+State returns the client's lifecycle state.
+
+<a name="NeonClient.Stop"></a>
+### func \(\*NeonClient\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/client.go#L204>)
+
+```go
+func (c *NeonClient) Stop() error
+```
+
+Stop sends DISCONNECT\_NOTICE and closes the socket.
+
+<a name="NeonConfig"></a>
+## type [NeonConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L16-L73>)
+
+NeonConfig holds the configuration shared by NeonRelay, NeonHost and NeonClient.
+
+Start from DefaultConfig and change fields directly:
+
+```
+cfg := qtineon.DefaultConfig()
+cfg.RelayPort = 9001
+cfg.HostSessionTickRate = 30
+```
+
+Every option, its default and its valid range are the same in every QTI Neon implementation \(see CONFIGURATION.md\). The component constructors call Validate and return its error.
+
+One instance can be shared by components in the same process, except when DTLS is enabled: the relay needs a server DtlsConfig and hosts and clients need a client one.
+
+```go
+type NeonConfig struct {
+    // BufferSize: Maximum UDP datagram size in bytes that is accepted when EnforceBufferSize is true.
+    BufferSize int
+    // EnforceBufferSize: If true, received datagrams longer than BufferSize are discarded. If false, datagrams of any size up to 65535 bytes are accepted.
+    EnforceBufferSize bool
+    // RelayPort: UDP port the relay binds to. 0 picks an ephemeral port.
+    RelayPort int
+    // RelayCleanupIntervalMs: How often the relay evicts stale peers, pending requests and rate limiters (ms).
+    RelayCleanupIntervalMs int
+    // RelayClientTimeoutMs: How long a peer, pending connection or rate limiter may be silent before the relay evicts it (ms).
+    RelayClientTimeoutMs int
+    // RelayMainLoopSleepMs: Sleep between relay loop iterations (ms).
+    RelayMainLoopSleepMs int
+    // MaxPendingConnections: Maximum connection requests, and separately reconnect requests, the relay holds while waiting for hosts.
+    MaxPendingConnections int
+    // MaxRateLimiters: Maximum number of source addresses the relay tracks for rate limiting. Packets from new sources are dropped when full.
+    MaxRateLimiters int
+    // MaxPacketsPerSecond: Maximum packets per second the relay accepts from one source address.
+    MaxPacketsPerSecond int
+    // MaxClientsPerSession: Maximum connected clients in one session, enforced by both the relay and the host.
+    MaxClientsPerSession int
+    // MaxTotalConnections: Maximum connected clients across all sessions on one relay.
+    MaxTotalConnections int
+    // HostAckTimeoutMs: How long the host waits for a SESSION_CONFIG acknowledgement before resending it (ms).
+    HostAckTimeoutMs int
+    // HostMaxAckRetries: How many times the host resends an unacknowledged SESSION_CONFIG.
+    HostMaxAckRetries int
+    // HostSessionTokenTimeoutMs: How long a disconnected client's reconnect token stays valid (ms).
+    HostSessionTokenTimeoutMs int
+    // HostGracefulShutdownTimeoutMs: How long NeonHost.stop() waits for outstanding acknowledgements (ms).
+    HostGracefulShutdownTimeoutMs int
+    // HostProcessingLoopSleepMs: Sleep between host loop iterations (ms).
+    HostProcessingLoopSleepMs int
+    // HostPingIntervalMs: How often the host pings the relay to keep its session registered (ms).
+    HostPingIntervalMs int
+    // HostSessionTickRate: Tick rate advertised to clients in SESSION_CONFIG.
+    HostSessionTickRate int16
+    // HostSessionMaxPacketSize: Maximum game packet payload size in bytes, advertised to clients and enforced on send.
+    HostSessionMaxPacketSize int16
+    // ClientConnectionTimeoutMs: Timeout for the DTLS handshake, relay registration, connect and each reconnect attempt (ms).
+    ClientConnectionTimeoutMs int
+    // ClientPingIntervalMs: How often a client pings the host (ms).
+    ClientPingIntervalMs int
+    // ClientInitialReconnectDelayMs: Delay before the second reconnect attempt; doubles after each failed attempt (ms).
+    ClientInitialReconnectDelayMs int
+    // ClientMaxReconnectDelayMs: Upper bound for the reconnect delay (ms).
+    ClientMaxReconnectDelayMs int
+    // ClientMaxReconnectAttempts: Default number of reconnect attempts.
+    ClientMaxReconnectAttempts int
+    // ClientProcessingLoopSleepMs: Sleep between client loop iterations (ms).
+    ClientProcessingLoopSleepMs int
+    // ReliablePacketTimeoutMs: How long to wait for an ACK before resending a reliable packet (ms).
+    ReliablePacketTimeoutMs int
+    // ReliablePacketMaxRetries: How many times a reliable packet is resent before delivery is reported as failed.
+    ReliablePacketMaxRetries int
+    // DTLS is the DTLS configuration, or nil to disable encryption.
+    DTLS *DtlsConfig
+}
+```
+
+<a name="DefaultConfig"></a>
+### func [DefaultConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L76>)
+
+```go
+func DefaultConfig() *NeonConfig
+```
+
+DefaultConfig returns a NeonConfig holding the defaults shared by every QTI Neon implementation.
+
+<a name="NeonConfig.IsDTLSEnabled"></a>
+### func \(\*NeonConfig\) [IsDTLSEnabled](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L109>)
+
+```go
+func (c *NeonConfig) IsDTLSEnabled() bool
+```
+
+IsDTLSEnabled reports whether a DtlsConfig has been set.
+
+<a name="NeonConfig.Validate"></a>
+### func \(\*NeonConfig\) [Validate](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/config.go#L116>)
+
+```go
+func (c *NeonConfig) Validate() error
+```
+
+Validate returns an error naming the first option that is out of range.
+
+<a name="NeonHost"></a>
+## type [NeonHost](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L54-L80>)
+
+NeonHost is a session host for the Neon multiplayer protocol.
+
+The host registers a session with the relay, admits clients \(assigning client IDs and reconnect tokens\), delivers SESSION\_CONFIG reliably, answers pings, and hands game packets to the application. Its behaviour is the same in every QTI Neon implementation; see ARCHITECTURE.md.
+
+```
+host, err := qtineon.NewHost(42, "relay.example.com:7777", qtineon.DefaultConfig())
+host.SetClientConnectCallback(func(id uint8, name string, sid int32) { ... })
+host.SetUnhandledPacketCallback(func(t, from uint8, payload []byte, seq uint16) { ... })
+go host.StartAndRun()
+```
+
+Callbacks run on the goroutine running StartAndRun.
+
+```go
+type NeonHost struct {
+    // contains filtered or unexported fields
+}
+```
+
+<a name="NewHost"></a>
+### func [NewHost](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L83>)
+
+```go
+func NewHost(sessionID int32, relayAddress string, config *NeonConfig) (*NeonHost, error)
+```
+
+NewHost creates a host for sessionID \(which must be positive\) that will register with relayAddress \("host:port"\). A nil config uses DefaultConfig.
+
+<a name="NeonHost.AcknowledgePacket"></a>
+### func \(\*NeonHost\) [AcknowledgePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L521>)
+
+```go
+func (h *NeonHost) AcknowledgePacket(senderID uint8, sequence uint16) (bool, error)
+```
+
+AcknowledgePacket acknowledges a packet received from senderID, so a sender using SendReliablePacket stops resending it. It reports true the first time this packet is acknowledged and false for a duplicate.
+
+<a name="NeonHost.Close"></a>
+### func \(\*NeonHost\) [Close](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L220>)
+
+```go
+func (h *NeonHost) Close() error
+```
+
+Close stops the host if it is running, otherwise just closes its socket.
+
+<a name="NeonHost.ConnectedClients"></a>
+### func \(\*NeonHost\) [ConnectedClients](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L547>)
+
+```go
+func (h *NeonHost) ConnectedClients() []ClientInfo
+```
+
+ConnectedClients returns a snapshot of connected clients ordered by ID.
+
+<a name="NeonHost.IsRunning"></a>
+### func \(\*NeonHost\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L244>)
+
+```go
+func (h *NeonHost) IsRunning() bool
+```
+
+IsRunning reports whether the host is in the RUNNING state.
+
+<a name="NeonHost.LocalAddress"></a>
+### func \(\*NeonHost\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L253>)
+
+```go
+func (h *NeonHost) LocalAddress() *net.UDPAddr
+```
+
+LocalAddress returns the local address of the host's socket.
+
+<a name="NeonHost.SendPacket"></a>
+### func \(\*NeonHost\) [SendPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L496>)
+
+```go
+func (h *NeonHost) SendPacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
+```
+
+SendPacket sends a game packet of packetType \(0x10\-0xFF\) to destID \(a client ID, or 0 to broadcast to every client\). The payload must be at most HostSessionMaxPacketSize bytes. It returns the packet's sequence number.
+
+<a name="NeonHost.SendReliablePacket"></a>
+### func \(\*NeonHost\) [SendReliablePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L505>)
+
+```go
+func (h *NeonHost) SendReliablePacket(payload []byte, packetType uint8, destID uint8) (uint16, error)
+```
+
+SendReliablePacket sends a game packet to one client \(2\-254\) and resends it until that client acknowledges it with AcknowledgePacket. If it is never acknowledged, the delivery failed callback fires. It returns the packet's sequence number.
+
+<a name="NeonHost.SessionID"></a>
+### func \(\*NeonHost\) [SessionID](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L250>)
+
+```go
+func (h *NeonHost) SessionID() int32
+```
+
+SessionID returns the session this host serves.
+
+<a name="NeonHost.SetClientConnectCallback"></a>
+### func \(\*NeonHost\) [SetClientConnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L118>)
+
+```go
+func (h *NeonHost) SetClientConnectCallback(callback func(clientID uint8, name string, sessionID int32))
+```
+
+SetClientConnectCallback sets the callback fired with \(clientID, name, sessionID\) when a client joins or rejoins.
+
+<a name="NeonHost.SetClientDenyCallback"></a>
+### func \(\*NeonHost\) [SetClientDenyCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L125>)
+
+```go
+func (h *NeonHost) SetClientDenyCallback(callback func(name, reason string))
+```
+
+SetClientDenyCallback sets the callback fired with \(name, reason\) when the host denies a connection or reconnection by a known name.
+
+<a name="NeonHost.SetClientDisconnectCallback"></a>
+### func \(\*NeonHost\) [SetClientDisconnectCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L132>)
+
+```go
+func (h *NeonHost) SetClientDisconnectCallback(callback func(clientID uint8))
+```
+
+SetClientDisconnectCallback sets the callback fired with the client ID when a client disconnects or the relay evicts it.
+
+<a name="NeonHost.SetDeliveryFailedCallback"></a>
+### func \(\*NeonHost\) [SetDeliveryFailedCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L153>)
+
+```go
+func (h *NeonHost) SetDeliveryFailedCallback(callback func(sequence uint16))
+```
+
+SetDeliveryFailedCallback sets the callback fired with the sequence number of a reliable packet that was never acknowledged.
+
+<a name="NeonHost.SetGamePacketRegistry"></a>
+### func \(\*NeonHost\) [SetGamePacketRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L160>)
+
+```go
+func (h *NeonHost) SetGamePacketRegistry(registry *GamePacketRegistry)
+```
+
+SetGamePacketRegistry sets the game packet types advertised to clients. Without one, an empty registry is sent.
+
+<a name="NeonHost.SetPingReceivedCallback"></a>
+### func \(\*NeonHost\) [SetPingReceivedCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L139>)
+
+```go
+func (h *NeonHost) SetPingReceivedCallback(callback func(clientID uint8))
+```
+
+SetPingReceivedCallback sets the callback fired with the sender's client ID for every PING received from a client.
+
+<a name="NeonHost.SetUnhandledPacketCallback"></a>
+### func \(\*NeonHost\) [SetUnhandledPacketCallback](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L146>)
+
+```go
+func (h *NeonHost) SetUnhandledPacketCallback(callback GamePacketHandler)
+```
+
+SetUnhandledPacketCallback sets the callback fired for every game packet \(type \>= 0x10\).
+
+<a name="NeonHost.Start"></a>
+### func \(\*NeonHost\) [Start](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L167>)
+
+```go
+func (h *NeonHost) Start() error
+```
+
+Start registers the session with the relay without running the loop. Use StartAndRun instead for typical use.
+
+<a name="NeonHost.StartAndRun"></a>
+### func \(\*NeonHost\) [StartAndRun](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L228>)
+
+```go
+func (h *NeonHost) StartAndRun() error
+```
+
+StartAndRun registers with the relay and runs the host loop until Stop is called.
+
+<a name="NeonHost.State"></a>
+### func \(\*NeonHost\) [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L247>)
+
+```go
+func (h *NeonHost) State() State
+```
+
+State returns the host's lifecycle state.
+
+<a name="NeonHost.Stop"></a>
+### func \(\*NeonHost\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/host.go#L206>)
+
+```go
+func (h *NeonHost) Stop() error
+```
+
+Stop waits up to HostGracefulShutdownTimeoutMs for SESSION\_CONFIG ACKs, sends DISCONNECT\_NOTICE and closes the socket.
+
+<a name="NeonPacket"></a>
+## type [NeonPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L577-L580>)
+
+NeonPacket is a fully parsed Neon protocol packet.
+
+Consists of a fixed 8\-byte PacketHeader followed by a variable\-length payload.
+
+```go
+type NeonPacket struct {
+    Header  PacketHeader
+    Payload Payload
+}
+```
+
+<a name="NeonPacketFromBytes"></a>
+### func [NeonPacketFromBytes](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L604>)
+
+```go
+func NeonPacketFromBytes(data []byte) (NeonPacket, error)
+```
+
+NeonPacketFromBytes parses a complete packet from data.
+
+<a name="NewNeonPacket"></a>
+### func [NewNeonPacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L583>)
+
+```go
+func NewNeonPacket(packetType PacketType, sequence uint16, clientID, destID uint8, payload Payload) NeonPacket
+```
+
+NewNeonPacket is a convenience constructor that fills the header magic and version.
+
+<a name="NeonPacket.ToBytes"></a>
+### func \(NeonPacket\) [ToBytes](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L591>)
+
+```go
+func (p NeonPacket) ToBytes() ([]byte, error)
+```
+
+ToBytes serialises the complete packet to bytes.
+
+<a name="NeonRelay"></a>
+## type [NeonRelay](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L42-L56>)
+
+NeonRelay is a UDP relay server for the Neon multiplayer protocol.
+
+A relay routes packets between session hosts and clients. It manages session membership, enforces per\-source rate limits, mediates the connect and reconnect handshakes, and evicts silent peers. It never interprets game packets. The exact behaviour is specified in ARCHITECTURE.md and is the same in every QTI Neon implementation.
+
+```
+relay, err := qtineon.NewRelay("0.0.0.0", qtineon.DefaultConfig())
+go relay.StartAndRun()
+// ... later ...
+relay.Stop()
+```
+
+Custom packet handling can be added with SetPacketHandler, replying with Send.
+
+All packet handling happens on the goroutine running StartAndRun.
+
+```go
+type NeonRelay struct {
+    // contains filtered or unexported fields
+}
+```
+
+<a name="NewRelay"></a>
+### func [NewRelay](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L59>)
+
+```go
+func NewRelay(bindAddress string, config *NeonConfig) (*NeonRelay, error)
+```
+
+NewRelay creates a relay bound to bindAddress \(an IP address or host name, e.g. "0.0.0.0"\) on config.RelayPort. A nil config uses DefaultConfig.
+
+<a name="NeonRelay.Close"></a>
+### func \(\*NeonRelay\) [Close](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L113>)
+
+```go
+func (r *NeonRelay) Close() error
+```
+
+Close stops the relay if it is running, otherwise just closes its socket.
+
+<a name="NeonRelay.IsRunning"></a>
+### func \(\*NeonRelay\) [IsRunning](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L139>)
+
+```go
+func (r *NeonRelay) IsRunning() bool
+```
+
+IsRunning reports whether the relay is in the RUNNING state.
+
+<a name="NeonRelay.LocalAddress"></a>
+### func \(\*NeonRelay\) [LocalAddress](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L145>)
+
+```go
+func (r *NeonRelay) LocalAddress() *net.UDPAddr
+```
+
+LocalAddress returns the local address the relay is bound to.
+
+<a name="NeonRelay.Send"></a>
+### func \(\*NeonRelay\) [Send](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L92>)
+
+```go
+func (r *NeonRelay) Send(packet NeonPacket, dest net.UDPAddr) error
+```
+
+Send sends a packet to dest, encrypting it if a DTLS session with that address exists.
+
+<a name="NeonRelay.SetPacketHandler"></a>
+### func \(\*NeonRelay\) [SetPacketHandler](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L87>)
+
+```go
+func (r *NeonRelay) SetPacketHandler(handler func(packet NeonPacket, source net.UDPAddr) bool)
+```
+
+SetPacketHandler sets a handler called for every packet that passes rate limiting, before the relay's default handling. Return true from it to consume the packet. Pass nil to remove it. Set it before StartAndRun.
+
+<a name="NeonRelay.Start"></a>
+### func \(\*NeonRelay\) [Start](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L97>)
+
+```go
+func (r *NeonRelay) Start() error
+```
+
+Start starts the relay without running its loop. Use StartAndRun instead for typical use.
+
+<a name="NeonRelay.StartAndRun"></a>
+### func \(\*NeonRelay\) [StartAndRun](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L123>)
+
+```go
+func (r *NeonRelay) StartAndRun() error
+```
+
+StartAndRun starts the relay and runs its loop until Stop is called.
+
+```
+go relay.StartAndRun()
+```
+
+<a name="NeonRelay.State"></a>
+### func \(\*NeonRelay\) [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L142>)
+
+```go
+func (r *NeonRelay) State() State
+```
+
+State returns the relay's lifecycle state.
+
+<a name="NeonRelay.Stop"></a>
+### func \(\*NeonRelay\) [Stop](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/relay.go#L108>)
+
+```go
+func (r *NeonRelay) Stop() error
+```
+
+Stop stops the relay and closes its socket.
+
+<a name="PacketHeader"></a>
+## type [PacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L114-L121>)
+
+PacketHeader is the fixed 8\-byte little\-endian packet header.
+
+Layout: magic\(2\) version\(1\) packetType\(1\) sequence\(2\) clientID\(1\) destinationID\(1\).
+
+```go
+type PacketHeader struct {
+    Magic         uint16
+    Version       uint8
+    PacketType    uint8
+    Sequence      uint16
+    ClientID      uint8
+    DestinationID uint8
+}
+```
+
+<a name="NewPacketHeader"></a>
+### func [NewPacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L124>)
+
+```go
+func NewPacketHeader(packetType uint8, sequence uint16, clientID, destinationID uint8) PacketHeader
+```
+
+NewPacketHeader creates a header with the canonical magic and current version.
+
+<a name="UnmarshalPacketHeader"></a>
+### func [UnmarshalPacketHeader](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L148>)
+
+```go
+func UnmarshalPacketHeader(data []byte) (PacketHeader, error)
+```
+
+UnmarshalPacketHeader parses a header from the first 8 bytes of data.
+
+<a name="PacketHeader.MarshalBinary"></a>
+### func \(PacketHeader\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L136>)
+
+```go
+func (h PacketHeader) MarshalBinary() ([]byte, error)
+```
+
+MarshalBinary serialises the header to 8 bytes, little\-endian.
+
+<a name="PacketType"></a>
+## type [PacketType](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L72>)
+
+PacketType identifies the kind of payload a packet carries.
+
+Values 0x10 and above are treated as GamePacket and are application\-defined.
+
+```go
+type PacketType uint8
+```
+
+<a name="ConnectRequestType"></a>
+
+```go
+const (
+    ConnectRequestType     PacketType = 0x01
+    ConnectAcceptType      PacketType = 0x02
+    ConnectDenyType        PacketType = 0x03
+    SessionConfigType      PacketType = 0x04
+    PacketTypeRegistryType PacketType = 0x05
+    HostRegisterType       PacketType = 0x06
+    PingType               PacketType = 0x0B
+    PongType               PacketType = 0x0C
+    DisconnectNoticeType   PacketType = 0x0D
+    AckType                PacketType = 0x0E
+    ReconnectRequestType   PacketType = 0x0F
+    GamePacketType         PacketType = 0x10
+)
+```
+
+<a name="PacketTypeFromByte"></a>
+### func [PacketTypeFromByte](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L92>)
+
+```go
+func PacketTypeFromByte(b byte) (PacketType, error)
+```
+
+PacketTypeFromByte returns the PacketType for wire byte b.
+
+Any value \>= 0x10 returns GamePacketType.
+
+<a name="PacketType.IsCorePacket"></a>
+### func \(PacketType\) [IsCorePacket](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L107>)
+
+```go
+func (t PacketType) IsCorePacket() bool
+```
+
+IsCorePacket reports whether t is a protocol\-defined type, as opposed to GamePacketType.
+
+<a name="PacketTypeEntry"></a>
+## type [PacketTypeEntry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L314-L318>)
+
+PacketTypeEntry is a single entry in a PacketTypeRegistry.
+
+```go
+type PacketTypeEntry struct {
+    PacketID    uint8
+    Name        string
+    Description string
+}
+```
+
+<a name="PacketTypeEntry.MarshalBinary"></a>
+### func \(PacketTypeEntry\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L320>)
+
+```go
+func (e PacketTypeEntry) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="PacketTypeRegistry"></a>
+## type [PacketTypeRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L373-L375>)
+
+PacketTypeRegistry is the payload for PacketTypeRegistryType.
+
+Sent by the host to advertise application\-defined packet types.
+
+```go
+type PacketTypeRegistry struct {
+    Entries []PacketTypeEntry
+}
+```
+
+<a name="UnmarshalPacketTypeRegistry"></a>
+### func [UnmarshalPacketTypeRegistry](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L393>)
+
+```go
+func UnmarshalPacketTypeRegistry(data []byte) (PacketTypeRegistry, error)
+```
+
+
+
+<a name="PacketTypeRegistry.MarshalBinary"></a>
+### func \(PacketTypeRegistry\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L377>)
+
+```go
+func (p PacketTypeRegistry) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="Payload"></a>
+## type [Payload](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L170-L172>)
+
+Payload is implemented by every packet payload type.
+
+```go
+type Payload interface {
+    MarshalBinary() ([]byte, error)
+}
+```
+
+<a name="Ping"></a>
+## type [Ping](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L442-L444>)
+
+Ping is the payload for PingType.
+
+Carries the sender's timestamp so the receiver can echo it back.
+
+```go
+type Ping struct {
+    Timestamp uint64
+}
+```
+
+<a name="UnmarshalPing"></a>
+### func [UnmarshalPing](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L452>)
+
+```go
+func UnmarshalPing(data []byte) (Ping, error)
+```
+
+
+
+<a name="Ping.MarshalBinary"></a>
+### func \(Ping\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L446>)
+
+```go
+func (p Ping) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="Pong"></a>
+## type [Pong](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L462-L464>)
+
+Pong is the payload for PongType.
+
+Echoes the Ping.Timestamp so the sender can compute round\-trip time.
+
+```go
+type Pong struct {
+    OriginalTimestamp uint64
+}
+```
+
+<a name="UnmarshalPong"></a>
+### func [UnmarshalPong](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L472>)
+
+```go
+func UnmarshalPong(data []byte) (Pong, error)
+```
+
+
+
+<a name="Pong.MarshalBinary"></a>
+### func \(Pong\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L466>)
+
+```go
+func (p Pong) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="ReconnectRequest"></a>
+## type [ReconnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L532-L536>)
+
+ReconnectRequest is the payload for ReconnectRequestType.
+
+Sent by a client to rejoin a session using a previously issued token.
+
+```go
+type ReconnectRequest struct {
+    Token            uint64
+    SessionID        int32
+    PreviousClientID uint8
+}
+```
+
+<a name="UnmarshalReconnectRequest"></a>
+### func [UnmarshalReconnectRequest](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L546>)
+
+```go
+func UnmarshalReconnectRequest(data []byte) (ReconnectRequest, error)
+```
+
+
+
+<a name="ReconnectRequest.MarshalBinary"></a>
+### func \(ReconnectRequest\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L538>)
+
+```go
+func (p ReconnectRequest) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="SessionConfig"></a>
+## type [SessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L288-L292>)
+
+SessionConfig is the payload for SessionConfigType.
+
+Sent reliably by the host to each connecting client.
+
+```go
+type SessionConfig struct {
+    Version       uint8
+    TickRate      int16
+    MaxPacketSize int16
+}
+```
+
+<a name="UnmarshalSessionConfig"></a>
+### func [UnmarshalSessionConfig](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L302>)
+
+```go
+func UnmarshalSessionConfig(data []byte) (SessionConfig, error)
+```
+
+
+
+<a name="SessionConfig.MarshalBinary"></a>
+### func \(SessionConfig\) [MarshalBinary](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/protocol.go#L294>)
+
+```go
+func (p SessionConfig) MarshalBinary() ([]byte, error)
+```
+
+
+
+<a name="State"></a>
+## type [State](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/lifecycle.go#L9>)
+
+State is the lifecycle state of a NeonRelay, NeonHost or NeonClient.
+
+```go
+type State uint8
+```
+
+<a name="StateCreated"></a>
+
+```go
+const (
+    StateCreated State = iota
+    StateStarting
+    StateRunning
+    StateStopping
+    StateStopped
+    StateFailed
+)
+```
+
+<a name="State.String"></a>
+### func \(State\) [String](<https://github.com/quiet-terminal-interactive/qtineon/blob/main/go/lifecycle.go#L20>)
+
+```go
+func (s State) String() string
 ```
 
 

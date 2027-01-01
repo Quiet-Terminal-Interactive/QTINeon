@@ -1,97 +1,49 @@
-# Architecture — Java
+# Architecture: Java
 
-This document covers the Java implementation internals. For the protocol topology, session lifecycle, and handshake sequences see [ARCHITECTURE.md](../ARCHITECTURE.md).
+This document covers how the Java implementation is organised. What the relay, host and client do (lifecycle, routing, admission, reliable delivery, error handling) is specified once, for all five implementations, in the root [ARCHITECTURE.md](../ARCHITECTURE.md). The wire format is in [PROTOCOL.md](../PROTOCOL.md) and the options in [CONFIGURATION.md](CONFIGURATION.md).
 
-## Component Responsibilities
+## Layout
 
-### NeonRelay
+| Package  | Class                                         | Role                                                       |
+| -------- | --------------------------------------------- | ---------------------------------------------------------- |
+| `relay`  | `NeonRelay`                                   | Relay loop, routing, pending connects and reconnects       |
+| `relay`  | `SessionManager`                              | Hosts, members and addresses per session                   |
+| `relay`  | `RateLimiter`                                 | Per-source token bucket                                    |
+| `host`   | `NeonHost`                                    | Admission, client table, reservations, keepalive           |
+| `client` | `NeonClient`                                  | Handshake, keepalive, reconnect                            |
+| `core`   | `Lifecycle`, `AbstractLifecycle`              | The state machine every component shares                   |
+| `core`   | `NeonSocket`                                  | Non-blocking `DatagramChannel` with discard rules and DTLS |
+| `core`   | `NeonPacket`, `PacketHeader`, `PacketPayload` | Strict codec                                               |
+| `core`   | `AckTracker`, `DuplicateFilter`               | Reliable delivery                                          |
+| `core`   | `GamePacketRegistry`, `GamePacketDescriptor`  | Game packet type registry                                  |
+| `core`   | `NeonConfig`                                  | Immutable configuration built with `NeonConfig.builder()`  |
+| `core`   | `DtlsConfig`, `DtlsSession`                   | `SSLContext` factories and the `SSLEngine` state machine   |
+| `core`   | `ByteBufferPool`                              | Reusable receive buffers                                   |
+| `core`   | `NeonVersion`                                 | `LIBRARY_VERSION`                                          |
 
-The relay parses the 8-byte header plus the payloads of lifecycle packets. `HOST_REGISTER`, `CONNECT_REQUEST`, `CONNECT_ACCEPT`, `RECONNECT_REQUEST`, and `DISCONNECT_NOTICE` have relay-specific handlers; other valid packets, including `CONNECT_DENY`, are routed opaquely by destination ID.
+## Threading model
 
-- `SessionManager` — stores host and client `SocketAddress` mappings per session
-- `RateLimiter` — per-source packet rate enforcement
-- `pendingConnections` — FIFO queue of in-flight connect requests
-- `pendingBySession` — map of pending reconnect entries keyed by `"sessionId:clientId"`
-
-### NeonHost
-
-- Assigns client IDs via `nextClientId.getAndIncrement()` — atomic, no locking
-- Reserves client names via `connectedNames.putIfAbsent(name)` — atomic
-- Generates a cryptographically random session token per client via `SecureRandom`
-- Sends `SESSION_CONFIG` reliably, tracked by `AckStateMachine`
-- Maintains `connectedClients` and `disconnectedClients` as `ConcurrentHashMap`
-- Dispatches game packets to the application via `unhandledPacketCallback`
-
-### NeonClient
-
-- Performs a blocking handshake loop using a `Selector` — carrier thread is never pinned
-- Stores session token and client ID as `AtomicReference` / `AtomicInteger` for reconnect
-- Drives the packet loop via `run()` or application-controlled `processPackets()`
-- Recreates `NeonSocket` on reconnect if the original socket is closed
-
-## Threading Model
-
-All three components are designed for a single dedicated virtual thread:
+Each component is driven by one thread, normally a virtual thread:
 
 ```java
-Thread.ofVirtual().start(relay::startAndRun);
-Thread.ofVirtual().start(() -> host.startAndRun());
-Thread.ofVirtual().start(client::run);
+Thread.ofVirtual().start(() -> { try { relay.startAndRun(); } catch (Exception e) { ... } });
 ```
 
-The processing loops sleep between iterations (`relayMainLoopSleepMs`, `hostProcessingLoopSleepMs`, `clientProcessingLoopSleepMs`) and yield to the virtual thread scheduler. `DatagramChannel` is always non-blocking; blocking semantics during handshakes are emulated with a `Selector` so carrier threads are never pinned.
+`startAndRun()` (relay, host) and `run()` (client) loop on the calling thread. An application that owns its own loop calls `processPackets()` instead. Sending methods (`sendPacket`, `sendReliablePacket`, `acknowledgePacket`, `close`) are safe from any thread: the host guards its client tables with one lock, sequences are `AtomicInteger`s, and callbacks are `volatile`.
 
-Shared state between threads uses `ConcurrentHashMap` and `AtomicInteger`/`AtomicReference`. The relay's `pendingBySession` and `pendingConnections` maps are only accessed from the single relay processing thread.
+`DatagramChannel` is always non-blocking. Waits (handshakes, receive timeouts) use a `Selector`, so a virtual thread never pins its carrier.
 
-## DTLS Implementation
+## Packet loop
 
-DTLS is relay-terminated. Each peer (`NeonHost` or `NeonClient`) maintains a separate `DtlsSession` with the relay via `NeonSocket`.
+Every loop step reads every queued datagram, handles each, then does its timed work: the relay evicts idle peers and expired pending entries, the host resends or fails tracked packets and pings, and the client pings and resends. It then sleeps `relayMainLoopSleepMs`, `hostProcessingLoopSleepMs` or `clientProcessingLoopSleepMs`. An exception from a callback is logged and the loop continues.
 
-```
-NeonClient ──── DTLS ────► NeonRelay ◄──── DTLS ──── NeonHost
-```
+## Reliable delivery
 
-When DTLS is enabled (`NeonConfig.sslContext != null`):
+Two shared pieces implement the reliable rules in the root ARCHITECTURE.md:
 
-- **Relay** calls `NeonSocket.enableServerDtls(ctx)` on startup. Inbound `ClientHello` records (first byte `0x14–0x17`) from unknown peers automatically trigger server-side handshakes.
-- **Host / Client** calls `NeonSocket.performClientHandshake(ctx, relayAddr, timeoutMs)` during `doStart()`, before sending `HOST_REGISTER` or `CONNECT_REQUEST`.
-- After the handshake, `NeonSocket.send()` transparently encrypts and `NeonSocket.receive()` transparently decrypts all subsequent packets for that peer. Game code sees no difference.
+- **ACK tracker** (`AckTracker`): pending packets keyed by sequence, each with its destination, bytes, send time and resend count. The loop asks it each step which packets to resend and which have failed. The host keeps one tracker for `SESSION_CONFIG` (`hostAckTimeoutMs`, `hostMaxAckRetries`) and one for game packets (`reliablePacketTimeoutMs`, `reliablePacketMaxRetries`); the client keeps one for game packets.
+- **Duplicate filter** (`DuplicateFilter`): the last 1024 acknowledged sequences per sender, used by `acknowledgePacket` to report duplicates.
 
-`DtlsSession` wraps a single `SSLEngine` and drives the `NEED_WRAP` / `NEED_UNWRAP` / `NEED_TASK` / `NEED_UNWRAP_AGAIN` state machine. Sessions are keyed by `SocketAddress` in a `ConcurrentHashMap` on `NeonSocket`. On disconnect, `removeDtlsSession()` drops the session.
+## DTLS
 
-`DtlsConfig` provides factory methods for creating `SSLContext` instances:
-
-- `DtlsConfig.fromKeyStore(KeyStore, char[])` — relay server context (requires a private key)
-- `DtlsConfig.withTrustStore(KeyStore)` — production host/client context (trusts relay certificates)
-- `DtlsConfig.insecureTrustAll()` — development client context (accepts any certificate)
-
-## Packet Processing Loop
-
-```java
-while (isRunning()) {
-    // receive all buffered packets → handle each
-    check pending ACKs          // host only — AckStateMachine
-    check cleanup               // relay only — stale session eviction
-    check auto-ping             // client only
-    sleep(loopSleepMs);
-}
-```
-
-`SESSION_CONFIG` reliability is handled by `AckStateMachine` inside the host loop. `ReliablePacketManager` is available for opt-in reliability on game packets.
-
-## Key Classes
-
-| Class                   | Role                                                             |
-| ----------------------- | ---------------------------------------------------------------- |
-| `NeonRelay`             | Relay processing loop and packet routing                         |
-| `NeonHost`              | Host processing loop and client lifecycle                        |
-| `NeonClient`            | Client processing loop and reconnect                             |
-| `NeonSocket`            | UDP socket wrapper with optional DTLS                            |
-| `NeonConfig`            | Immutable configuration record                                   |
-| `SessionManager`        | Peer address map per session                                     |
-| `ReliablePacketManager` | Opt-in reliable delivery with retransmit and duplicate detection |
-| `AckStateMachine`       | Reliable delivery for `SESSION_CONFIG`                           |
-| `DtlsSession`           | SSLEngine state machine per peer                                 |
-| `DtlsConfig`            | SSLContext factory methods                                       |
-| `PacketType`            | Packet type byte constants                                       |
-| `NeonPacket`            | Packet parsing and serialisation                                 |
+When `NeonConfig.sslContext` is set, `NeonSocket` wraps each peer in a `DtlsSession` (one `SSLEngine` driving `NEED_WRAP` / `NEED_UNWRAP` / `NEED_TASK`). The relay accepts handshakes from any new address; the host and client handshake with the relay in `doStart()` before their first Neon packet. `DtlsConfig.fromKeyStore`, `withTrustStore` and `insecureTrustAll` build the contexts.

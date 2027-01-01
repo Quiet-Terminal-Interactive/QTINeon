@@ -171,12 +171,12 @@ func TestDtlsConnectClientIsAssignedID(t *testing.T) {
 func TestDtlsConnectClientReceivesSessionConfig(t *testing.T) {
 	s := newDtlsTestStack(t)
 
-	var configs []SessionConfig
+	configs := &recorder[SessionConfig]{}
 	client, err := NewClient("dtls-player2", s.newClientConfig())
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	client.SetSessionConfigCallback(func(sc SessionConfig) { configs = append(configs, sc) })
+	client.SetSessionConfigCallback(func(sc SessionConfig) { configs.add(sc) })
 	if ok := client.Connect(dtlsTestSessionID, net.JoinHostPort("127.0.0.1", strconv.Itoa(s.relayPort))); !ok {
 		t.Fatal("connect() returned false")
 	}
@@ -187,9 +187,9 @@ func TestDtlsConnectClientReceivesSessionConfig(t *testing.T) {
 		}
 	})
 
-	waitUntil(t, 5*time.Second, func() bool { return len(configs) > 0 })
-	if configs[0].TickRate != 60 {
-		t.Errorf("TickRate = %d, want 60", configs[0].TickRate)
+	waitUntil(t, 5*time.Second, func() bool { return len(configs.get()) > 0 })
+	if configs.get()[0].TickRate != 60 {
+		t.Errorf("TickRate = %d, want 60", configs.get()[0].TickRate)
 	}
 }
 
@@ -197,7 +197,7 @@ func TestDtlsGamePacketFromClientReachesHost(t *testing.T) {
 	s := newDtlsTestStack(t)
 
 	hostGotPacket := make(chan struct{}, 1)
-	s.host.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte) {
+	s.host.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte, _ uint16) {
 		select {
 		case hostGotPacket <- struct{}{}:
 		default:
@@ -212,7 +212,7 @@ func TestDtlsGamePacketFromClientReachesHost(t *testing.T) {
 		}
 	})
 
-	if err := client.SendPacket([]byte{1, 2, 3}, 0x10, 1); err != nil {
+	if _, err := client.SendPacket([]byte{1, 2, 3}, 0x10, 1); err != nil {
 		t.Fatalf("SendPacket: %v", err)
 	}
 

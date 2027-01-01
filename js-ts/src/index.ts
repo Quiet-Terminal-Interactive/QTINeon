@@ -1,12 +1,19 @@
+/** Library version. */
+export const LIBRARY_VERSION = "2.0.0";
+
 export { NeonConfig } from "./_config";
 export type { NeonConfigOptions } from "./_config";
 export {
   MAGIC,
   VERSION,
   HEADER_SIZE,
+  MAX_NAME_LENGTH,
+  MAX_REASON_LENGTH,
+  MAX_DESCRIPTION_LENGTH,
+  MAX_ENTRY_COUNT,
   PacketType,
   packetTypeFromByte,
-  signed16,
+  isValidName,
   isDtlsRecord,
   buildHeader,
   serializeHeader,
@@ -47,12 +54,15 @@ export type {
   NeonPacket,
 } from "./_protocol";
 
+export { State } from "./_lifecycle";
+export { setNeonLogger } from "./_log";
+export type { NeonLogger, NeonLogLevel } from "./_log";
 export { DtlsConfig, DtlsContext, DtlsSession } from "./dtls";
 export { GamePacketRegistry } from "./_registry";
 export type { GamePacketDescriptor } from "./_registry";
-export { ReliablePacketManager } from "./_reliable";
 export { NeonRelay } from "./relay";
 export { NeonHost } from "./host";
+export type { GamePacketCallback } from "./host";
 export { NeonClient } from "./client";
-export { parseAddress, addressKey } from "./_socket";
+export { parseAddress, splitAddress, addressKey } from "./_socket";
 export type { Address } from "./_socket";

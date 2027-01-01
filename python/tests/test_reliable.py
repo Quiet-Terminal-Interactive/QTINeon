@@ -1,117 +1,74 @@
-"""Tests for ReliablePacketManager in isolation."""
+"""Tests for the ACK tracker and duplicate filter behind reliable delivery."""
 
-import time
-import threading
-import pytest
-
-from qti_neon import NeonConfig, NeonPacket, PacketType, Ping, Ack
-from qti_neon._reliable import ReliablePacketManager
-from qti_neon._protocol import _signed16
+from qti_neon import Ack, GamePacket, NeonPacket, PacketHeader
+from qti_neon._ack import DUPLICATE_WINDOW, _AckTracker, _DuplicateFilter
 
 
-class _FakeSocket:
-    """Minimal socket stub that records sends and provides configurable receives."""
-
-    def __init__(self):
-        self.sent: list[tuple[NeonPacket, tuple]] = []
-        self._lock = threading.Lock()
-
-    def send_packet(self, packet: NeonPacket, addr: tuple) -> None:
-        with self._lock:
-            self.sent.append((packet, addr))
-
-    def sent_count(self) -> int:
-        with self._lock:
-            return len(self.sent)
-
-    @property
-    def is_closed(self) -> bool:
-        return False
+def _packet(seq: int, dest: int = 2) -> NeonPacket:
+    return NeonPacket(PacketHeader.create(0x10, seq, 1, dest), GamePacket(b"x"))
 
 
-class TestReliablePacketManager:
-    def _make(self, timeout_ms=200, max_retries=3):
-        sock = _FakeSocket()
-        cfg = NeonConfig(reliable_packet_timeout_ms=timeout_ms, reliable_packet_max_retries=max_retries)
-        mgr = ReliablePacketManager(sock, ("127.0.0.1", 9999), client_id=2, config=cfg)
-        return mgr, sock
+class TestAckTracker:
+    def test_nothing_due_before_timeout(self):
+        t = _AckTracker(100, 2)
+        t.track(_packet(1), 0)
+        r = t.process(99)
+        assert r.resend == [] and r.failed == []
+        assert t.has_pending
 
-    def _make_packet(self, seq=0):
-        return NeonPacket.create(PacketType.PING, seq, 2, 1, Ping(0))
+    def test_resends_then_fails(self):
+        t = _AckTracker(100, 2)
+        p = _packet(7)
+        t.track(p, 0)
+        assert t.process(100).resend == [p]
+        assert t.process(150).resend == []
+        assert t.process(200).resend == [p]
+        r = t.process(300)
+        assert r.resend == [] and r.failed == [7]
+        assert not t.has_pending
 
-    def test_send_reliable_records_pending(self):
-        mgr, sock = self._make()
-        pkt = self._make_packet(seq=5)
-        mgr.send_reliable(pkt)
-        assert sock.sent_count() == 1
-        assert mgr.has_pending
+    def test_zero_retries_fails_on_first_timeout(self):
+        t = _AckTracker(10, 0)
+        t.track(_packet(3), 0)
+        assert t.process(10).failed == [3]
 
-    def test_acknowledge_clears_pending(self):
-        mgr, sock = self._make()
-        pkt = self._make_packet(seq=5)
-        mgr.send_reliable(pkt)
-        mgr.acknowledge(5)
-        assert not mgr.has_pending
+    def test_acknowledge_stops_tracking(self):
+        t = _AckTracker(100, 2)
+        t.track(_packet(65535), 0)
+        assert t.acknowledge(65535)
+        assert not t.acknowledge(65535)
+        assert t.process(1000) == ([], [])
 
-    def test_retransmit_on_timeout(self):
-        mgr, sock = self._make(timeout_ms=50)
-        pkt = self._make_packet(seq=1)
-        mgr.send_reliable(pkt)
-        assert sock.sent_count() == 1
-        time.sleep(0.08)
-        mgr.process_retransmissions()
-        assert sock.sent_count() == 2  # retransmitted once
+    def test_forget_destination(self):
+        t = _AckTracker(100, 2)
+        t.track(_packet(1, dest=2), 0)
+        t.track(_packet(2, dest=3), 0)
+        t.forget_destination(2)
+        assert [p.header.sequence for p in t.process(100).resend] == [2]
 
-    def test_delivery_failed_callback(self):
-        failed: list[int] = []
-        mgr, sock = self._make(timeout_ms=20, max_retries=1)
-        mgr.set_on_delivery_failed(failed.append)
 
-        pkt = self._make_packet(seq=7)
-        mgr.send_reliable(pkt)
+class TestDuplicateFilter:
+    def test_first_time_then_duplicate(self):
+        f = _DuplicateFilter()
+        assert f.first_time(2, 10)
+        assert not f.first_time(2, 10)
+        assert f.first_time(3, 10)
 
-        # First timeout → retry
-        time.sleep(0.025)
-        mgr.process_retransmissions()
-        # Second timeout → failure
-        time.sleep(0.025)
-        mgr.process_retransmissions()
+    def test_window_forgets_oldest(self):
+        f = _DuplicateFilter()
+        for seq in range(DUPLICATE_WINDOW + 1):
+            assert f.first_time(2, seq)
+        assert f.first_time(2, 0)
+        assert not f.first_time(2, DUPLICATE_WINDOW)
 
-        assert 7 in failed
-        assert not mgr.has_pending
+    def test_forget_sender(self):
+        f = _DuplicateFilter()
+        f.first_time(2, 1)
+        f.forget(2)
+        assert f.first_time(2, 1)
 
-    def test_no_retransmit_after_ack(self):
-        mgr, sock = self._make(timeout_ms=30)
-        pkt = self._make_packet(seq=3)
-        mgr.send_reliable(pkt)
-        mgr.acknowledge(3)
-        time.sleep(0.05)
-        mgr.process_retransmissions()
-        assert sock.sent_count() == 1  # only the original send
-
-    def test_is_duplicate_detects_duplicate(self):
-        mgr, sock = self._make()
-        assert not mgr.is_duplicate(sender_id=2, sequence=10)
-        assert mgr.is_duplicate(sender_id=2, sequence=10)   # same seq again
-        assert mgr.is_duplicate(sender_id=2, sequence=9)    # older seq
-
-    def test_is_duplicate_different_senders_independent(self):
-        mgr, sock = self._make()
-        assert not mgr.is_duplicate(sender_id=2, sequence=5)
-        assert not mgr.is_duplicate(sender_id=3, sequence=5)
-
-    def test_is_duplicate_wrap_around(self):
-        mgr, sock = self._make()
-        # Move last-seen to near the wrap
-        mgr.is_duplicate(sender_id=2, sequence=65530)
-        # Sequence 1 after wrap-around is NOT a duplicate
-        assert not mgr.is_duplicate(sender_id=2, sequence=1)
-
-    def test_send_ack_for(self):
-        mgr, sock = self._make()
-        mgr.send_ack_for(42)
-        assert sock.sent_count() == 1
-        pkt, _ = sock.sent[-1]
-        assert PacketType.from_byte(pkt.header.packet_type) is PacketType.ACK
-        assert isinstance(pkt.payload, Ack)
-        assert 42 in pkt.payload.sequences
+    def test_sequences_wrap_to_16_bits(self):
+        f = _DuplicateFilter()
+        assert f.first_time(2, 65536 + 5)
+        assert not f.first_time(2, 5)
+        assert Ack((5,)).to_bytes() == Ack((65536 + 5,)).to_bytes()

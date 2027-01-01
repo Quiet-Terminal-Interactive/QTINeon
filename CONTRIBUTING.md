@@ -20,14 +20,14 @@ Include:
 
 ## Adding a Packet Type
 
-Any new packet type must be added to all implementations to maintain interoperability. The wire format is defined in [PROTOCOL.md](PROTOCOL.md) — that is the source of truth.
+Any new packet type must be added to all five implementations in the same change. The wire format is defined in [PROTOCOL.md](PROTOCOL.md) and the behaviour in [ARCHITECTURE.md](ARCHITECTURE.md); update both, add valid and invalid examples to `conformance/generate_vectors.py` (then regenerate `conformance/vectors.json`), and add the behaviour to `conformance/behaviour.py`.
 
 <details>
 <summary>Java</summary>
 
 1. Add a constant to `PacketType` with its byte value
 2. Add a `record` implementing `PacketPayload` with `toBytes()` and `fromBytes(byte[])`
-3. Register the deserializer in `PayloadDeserializer` / `NeonPacket.fromBytes()`
+3. Add a case to `NeonPacket.fromBytes()`
 4. Handle it in `NeonRelay.handlePacket()`, `NeonHost.handlePacket()`, or `NeonClient.handlePacket()` as appropriate
 5. Add tests
 
@@ -50,7 +50,7 @@ Any new packet type must be added to all implementations to maintain interoperab
 1. Add a member to the `PacketType` enum in `src/_protocol.ts`
 2. Add a payload interface (e.g. `MyPacketPayload`) and a type guard (`isMyPacket`)
 3. Add serialisation in `serializePacket` and deserialisation in `parsePacket`
-4. Handle it in `NeonRelay._handlePacket()`, `NeonHost._handlePacket()`, or `NeonClient._handlePacket()` as appropriate
+4. Handle it in `NeonRelay.handlePacket()`, `NeonHost.handlePacket()`, or `NeonClient.handlePacket()` as appropriate
 5. Export the new interface and type guard from `src/index.ts`
 6. Add tests
 
@@ -59,10 +59,10 @@ Any new packet type must be added to all implementations to maintain interoperab
 <details>
 <summary>Godot</summary>
 
-1. Add a constant to `_protocol.gd` (e.g. `const PT_MY_PACKET := 0x07`)
-2. Add `parse_my_packet(p)` and `build_my_packet(...)` static functions to `_protocol.gd`
-3. Add a `match` branch to `_handle_raw()` in `NeonRelay.gd`, `_handle_packet()` in `NeonHost.gd`, or `_handle_packet()` in `NeonClient.gd` as appropriate
-4. Add tests
+1. Add a constant to `_protocol.gd` (e.g. `const PT_MY_PACKET := 0x07`) and its name to `_PAYLOAD_NAMES`
+2. Add `match` branches to `decode_payload()` and `encode_payload()` in `_protocol.gd`
+3. Handle it in `_handle_packet()` in `NeonRelay.gd`, `NeonHost.gd` or `NeonClient.gd` as appropriate
+4. Add tests to `godot/tests/run_tests.gd`
 
 </details>
 
@@ -79,20 +79,18 @@ Any new packet type must be added to all implementations to maintain interoperab
 
 ## Adding a New Language Implementation
 
-New language implementations are always welcome. To be accepted, the implementation must be integrated into `test_compliance.py` and all compliance tests must pass.
+New language implementations are always welcome. To be accepted, an implementation must behave
+exactly like the others:
 
-Concretely, for a new implementation called `<lang>`:
-
-1. Add host and client script templates (analogous to `_PY_HOST` / `_PY_CLIENT` or the Java runners) that print the same sentinel markers: `HOST_READY`, `HOST_FAILED`, `CLIENT_CONNECTED:<id>:<name>`, `PACKET_RECEIVED:<type>:<sender>`, `CONNECTED:<id>`, `PACKET_SENT`, `CONNECT_FAILED`.
-2. Add a setup step (build, install, create an isolated environment) following the pattern of the Java `mvn install` and Python `venv` steps.
-3. Add two test functions:
-   - `_test_java_host_<lang>_client()` — Java host, new client (use a new session ID constant)
-   - `_test_<lang>_host_java_client()` — new host, Java client (use another new session ID constant)
-4. Call both functions from `main()`, appending failures to the `failures` list.
-5. Add cleanup of any build artifacts or temporary environments in the cleanup step.
-6. Update `CONTRIBUTING.md` with language-specific Requirements, Build, Tests, and Code Style sections.
-
-The Java implementation is the wire-format reference. If the new implementation disagrees with Java on packet framing or session handshake, fix the new implementation — not Java.
+1. Implement [PROTOCOL.md](PROTOCOL.md) and [ARCHITECTURE.md](ARCHITECTURE.md), and the options
+   in `conformance/config_fields.json` with their exact names, defaults and ranges. Add the
+   language to `conformance/generate_config_docs.py`.
+2. Test the codec against `conformance/vectors.json` (every valid vector decodes and re-encodes
+   byte for byte; every invalid vector is rejected).
+3. Add a runner under `conformance/runners/<lang>` that speaks the line protocol in
+   `conformance/runners/README.md`, and add it to the `Launcher` in `conformance/behaviour.py`.
+4. Make `python3 conformance/behaviour.py` pass, including the interop matrix.
+5. Update `CONTRIBUTING.md` with Requirements, Build, Tests and Code Style sections.
 
 ## Requirements
 
@@ -108,7 +106,7 @@ No additional dependencies are required for DTLS — `github.com/pion/dtls/v2` i
 <details>
 <summary>Godot</summary>
 
-- Godot 4.2+ (headless build required for the compliance test runner)
+- Godot 4.3+ (a headless build runs the tests)
 - No additional dependencies — all DTLS uses Godot's built-in `DTLSServer` / `PacketPeerDTLS` / `TLSOptions`
 
 </details>
@@ -128,14 +126,14 @@ No additional dependencies are required for DTLS — `github.com/pion/dtls/v2` i
 - pip / a virtual environment
 
 Optional for DTLS:
-- `pyopenssl>=23.0` (`pip install qti-neon[dtls]`)
+- OpenSSL 3 installed on the system (`libssl.so.3`), loaded with ctypes
 
 </details>
 
 <details>
 <summary>TypeScript</summary>
 
-- Node.js 18+
+- Node.js 20+
 - npm 9+
 
 Optional for DTLS:
@@ -168,11 +166,10 @@ gomarkdoc ./... --output ../docs/go/README.md
 
 No build step, the implementation is pure GDScript. Copy (or symlink) `godot/addons/qti_neon/` into your project's `addons/` directory and enable the plugin in **Project -> Project Settings -> Plugins**.
 
-To verify the compliance scripts parse correctly:
+To check that every script compiles and run the tests:
 
 ```bash
-cd godot
-godot --headless --check-only --script compliance/neon_host_runner.gd
+godot --headless --path godot -s res://tests/run_tests.gd
 ```
 
 </details>
@@ -256,35 +253,30 @@ go test ./... -run TestIntegration
 Tests are split by concern:
 
 | File                       | What it tests                                              |
-| -------------------------- | ----------------------------------------------------------- |
-| `protocol_test.go`         | Packet parsing, serialisation, config                       |
-| `config_test.go`           | NeonConfig validation                                        |
-| `relay_test.go`            | NeonRelay with raw socket counterparts                       |
-| `host_test.go`             | NeonHost with a mock relay                                   |
-| `client_test.go`           | NeonClient with a mock relay                                  |
-| `reliable_test.go`         | ReliablePacketManager in isolation                            |
-| `integration_test.go`      | Full stack: relay + host + client over loopback               |
-| `dtls_integration_test.go` | Full encrypted stack over loopback with a self-signed cert    |
+| -------------------------- | ---------------------------------------------------------- |
+| `protocol_test.go`         | Packet parsing and serialisation                           |
+| `conformance_test.go`      | Shared vectors in `conformance/vectors.json`               |
+| `config_test.go`           | NeonConfig validation                                      |
+| `relay_test.go`            | NeonRelay with raw socket counterparts                     |
+| `host_test.go`             | NeonHost with a mock relay                                 |
+| `client_test.go`           | NeonClient with a mock relay                               |
+| `integration_test.go`      | Full stack: relay + host + client over loopback            |
+| `dtls_integration_test.go` | Full encrypted stack over loopback with a self-signed cert |
 
 </details>
 
 <details>
 <summary>Godot</summary>
 
-The GDScript implementation is covered by the cross-language compliance test in `test_compliance.py` (tests E and F). There is no standalone unit test suite; protocol correctness is validated by interoperating with the Java reference implementation.
-
-To run the Godot compliance tests:
-
-```bash
-python3 test_compliance.py
-```
-
-Compliance scripts are in `godot/compliance/` and are run as:
+`godot/tests/run_tests.gd` is a headless suite: conformance vectors, config defaults and ranges,
+name rules, registry rules, the ACK tracker and duplicate filter, lifecycle rules, and an
+in-process relay + host + client integration test.
 
 ```bash
-godot --headless --path godot/ --script compliance/neon_host_runner.gd   -- <session_id> <relay>
-godot --headless --path godot/ --script compliance/neon_client_runner.gd -- <session_id> <relay>
+godot --headless --path godot -s res://tests/run_tests.gd
 ```
+
+The exit status is 0 when every test passes.
 
 </details>
 
@@ -313,11 +305,11 @@ Tests are split by concern:
 
 | Package       | What it tests                                   |
 | ------------- | ----------------------------------------------- |
-| `core`        | Protocol parsing, config, buffer pool           |
+| `core`        | Protocol parsing, config, sockets, buffer pool  |
+| `conformance` | Shared vectors in `conformance/vectors.json`    |
 | `relay`       | NeonRelay with raw socket counterparts          |
 | `host`        | NeonHost with a mock relay                      |
 | `client`      | NeonClient with a mock relay                    |
-| `reliability` | ReliablePacketManager in isolation              |
 | `integration` | Full stack: relay + host + client over loopback |
 
 </details>
@@ -353,7 +345,8 @@ Tests are split by concern:
 | `test_relay.py`       | NeonRelay with raw socket counterparts          |
 | `test_host.py`        | NeonHost with a mock relay                      |
 | `test_client.py`      | NeonClient with a mock relay                    |
-| `test_reliable.py`    | ReliablePacketManager in isolation              |
+| `test_reliable.py`    | ACK tracker and duplicate filter                |
+| `test_conformance.py` | Shared vectors in `conformance/vectors.json`    |
 | `test_integration.py` | Full stack: relay + host + client over loopback |
 
 </details>
@@ -376,15 +369,30 @@ npx vitest run tests/host.test.ts
 
 Tests are split by concern:
 
-| File                   | What it tests                                   |
-| ---------------------- | ----------------------------------------------- |
-| `protocol.test.ts`     | Packet parsing, serialisation, wire bytes       |
-| `relay.test.ts`        | NeonRelay with raw socket counterparts          |
-| `host.test.ts`         | NeonHost with a mock relay                      |
-| `client.test.ts`       | NeonClient with a mock relay                    |
-| `integration.test.ts`  | Full stack: relay + host + client over loopback |
+| File                  | What it tests                                   |
+| --------------------- | ----------------------------------------------- |
+| `protocol.test.ts`    | Packet parsing, serialisation, wire bytes       |
+| `config.test.ts`      | NeonConfig defaults and validation              |
+| `conformance.test.ts` | Shared vectors in `conformance/vectors.json`    |
+| `relay.test.ts`       | NeonRelay with raw socket counterparts          |
+| `host.test.ts`        | NeonHost with a mock relay                      |
+| `client.test.ts`      | NeonClient with a mock relay                    |
+| `integration.test.ts` | Full stack: relay + host + client over loopback |
 
 </details>
+
+### Cross-implementation behaviour
+
+`conformance/behaviour.py` runs every implementation through the same relay, host and client
+scenarios over raw UDP, then an interop matrix (every relay × every host, each with a client
+from every implementation):
+
+```bash
+mvn -q -f java/pom.xml compile
+npm --prefix js-ts run build
+GODOT=/path/to/godot python3 conformance/behaviour.py
+python3 conformance/behaviour.py --langs java,go --only relay,host   # a subset
+```
 
 ## Code Style
 
@@ -404,7 +412,7 @@ Tests are split by concern:
 <details>
 <summary>Godot</summary>
 
-- Godot 4.2+ GDScript with static typing where practical
+- Godot 4.3+ GDScript with static typing where practical
 - No `print()` in `addons/qti_neon/` (use `push_error()` / `push_warning()` for runtime diagnostics)
 - No comments that describe *what* the code does — only *why*, when non-obvious
 - No speculative abstractions — solve the problem in front of you

@@ -1,80 +1,110 @@
-"""ACK state machine used by NeonHost for reliable SESSION_CONFIG delivery."""
+"""Retransmission tracking and duplicate filtering for acknowledged packets."""
 
 from __future__ import annotations
 
-import time
-from dataclasses import dataclass
+import threading
+from collections import deque
 from typing import NamedTuple
 
 from ._protocol import NeonPacket
 
 
-class _AckEntry(NamedTuple):
-    packet: NeonPacket
-    sent_at: float
-    retries: int
+class _Entry:
+    __slots__ = ("packet", "destination_id", "sent_at_ms", "retries")
+
+    def __init__(self, packet: NeonPacket, sent_at_ms: float) -> None:
+        self.packet = packet
+        self.destination_id = packet.header.destination_id
+        self.sent_at_ms = sent_at_ms
+        self.retries = 0
 
 
 class ProcessResult(NamedTuple):
-    """Result of one `_AckStateMachine.process` tick."""
+    """What `_AckTracker.process` decided."""
 
-    needs_retry: list[int]
-    """Sequence numbers whose timeout elapsed and that should be retransmitted."""
+    resend: list[NeonPacket]
+    """Packets to send again now."""
     failed: list[int]
-    """Sequence numbers that have exhausted all retries."""
+    """Sequences that ran out of retries."""
 
 
-class _AckStateMachine:
-    """Tracks outbound ``SESSION_CONFIG`` packets awaiting acknowledgement.
+class _AckTracker:
+    """Tracks packets waiting for an ACK and decides when to resend them.
 
-    Used internally by `~qti_neon.host.NeonHost`. Call `process` on each host
-    loop iteration to drive retransmit logic.
+    A tracked packet is resent each time ``timeout_ms`` passes without an ACK.
+    After ``max_retries`` resends, the next timeout reports it as failed.
+    Thread-safe.
     """
 
-    def __init__(self, ack_timeout_ms: int, max_retries: int) -> None:
-        self._timeout_s: float = ack_timeout_ms / 1000.0
-        self._max_retries: int = max_retries
-        self._pending: dict[int, _AckEntry] = {}
+    def __init__(self, timeout_ms: int, max_retries: int) -> None:
+        self._timeout_ms = timeout_ms
+        self._max_retries = max_retries
+        self._pending: dict[int, _Entry] = {}
+        self._lock = threading.Lock()
 
-    def track(self, sequence: int, packet: NeonPacket) -> None:
-        """Begin tracking *packet* for retransmission until ACKed."""
-        self._pending[sequence] = _AckEntry(packet, time.monotonic(), 0)
+    def track(self, packet: NeonPacket, now_ms: float) -> None:
+        with self._lock:
+            self._pending[packet.header.sequence] = _Entry(packet, now_ms)
 
-    def process(self) -> ProcessResult:
-        """Evaluate pending entries and return which need a retry or have failed."""
-        now = time.monotonic()
-        needs_retry: list[int] = []
+    def acknowledge(self, sequence: int) -> bool:
+        with self._lock:
+            return self._pending.pop(sequence & 0xFFFF, None) is not None
+
+    def forget_destination(self, destination_id: int) -> None:
+        with self._lock:
+            for seq in [s for s, e in self._pending.items() if e.destination_id == destination_id]:
+                del self._pending[seq]
+
+    def process(self, now_ms: float) -> ProcessResult:
+        resend: list[NeonPacket] = []
         failed: list[int] = []
-        for seq, entry in self._pending.items():
-            if now - entry.sent_at >= self._timeout_s:
+        with self._lock:
+            for seq, entry in list(self._pending.items()):
+                if now_ms - entry.sent_at_ms < self._timeout_ms:
+                    continue
                 if entry.retries >= self._max_retries:
                     failed.append(seq)
+                    del self._pending[seq]
                 else:
-                    needs_retry.append(seq)
-        return ProcessResult(needs_retry, failed)
-
-    def mark_resent(self, sequence: int) -> NeonPacket | None:
-        """Record a retransmission attempt for *sequence*.
-
-        Returns the packet to retransmit, or ``None`` if *sequence* is no
-        longer tracked.
-        """
-        entry = self._pending.get(sequence)
-        if entry is None:
-            return None
-        self._pending[sequence] = _AckEntry(entry.packet, time.monotonic(), entry.retries + 1)
-        return entry.packet
-
-    def acknowledge(self, sequence: int) -> None:
-        """Remove *sequence* from the pending set."""
-        self._pending.pop(sequence, None)
-
-    def get_packet(self, sequence: int) -> NeonPacket | None:
-        """Return the tracked packet for *sequence*, or ``None``."""
-        entry = self._pending.get(sequence)
-        return entry.packet if entry else None
+                    entry.retries += 1
+                    entry.sent_at_ms = now_ms
+                    resend.append(entry.packet)
+        return ProcessResult(resend, failed)
 
     @property
     def has_pending(self) -> bool:
-        """``True`` while any packets are still awaiting acknowledgement."""
-        return bool(self._pending)
+        with self._lock:
+            return bool(self._pending)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._pending.clear()
+
+
+DUPLICATE_WINDOW = 1024
+"""How many sequence numbers `_DuplicateFilter` remembers per sender."""
+
+
+class _DuplicateFilter:
+    """Remembers the last `DUPLICATE_WINDOW` acknowledged sequences of each sender. Thread-safe."""
+
+    def __init__(self) -> None:
+        self._windows: dict[int, tuple[set[int], deque[int]]] = {}
+        self._lock = threading.Lock()
+
+    def first_time(self, sender_id: int, sequence: int) -> bool:
+        """Record (*sender_id*, *sequence*); return ``True`` the first time it is seen."""
+        seq = sequence & 0xFFFF
+        with self._lock:
+            seen, order = self._windows.setdefault(sender_id, (set(), deque()))
+            if seq in seen:
+                return False
+            seen.add(seq)
+            order.append(seq)
+            if len(order) > DUPLICATE_WINDOW:
+                seen.discard(order.popleft())
+            return True
+
+    def forget(self, sender_id: int) -> None:
+        with self._lock:
+            self._windows.pop(sender_id, None)

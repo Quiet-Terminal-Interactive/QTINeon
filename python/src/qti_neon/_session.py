@@ -1,134 +1,112 @@
-"""Relay-internal session and peer address management."""
+"""Relay-side session membership."""
 
 from __future__ import annotations
 
-import time
-from typing import Iterator
+Address = tuple[str, int]
 
 
-class _Session:
-    __slots__ = ("peers", "last_activity")
+class _Peer:
+    """One member of a session: its host (client ID 1) or a client."""
 
-    def __init__(self) -> None:
-        self.peers: dict[int, tuple[str, int]] = {}
-        self.last_activity: float = time.monotonic()
+    __slots__ = ("session_id", "client_id", "address", "last_seen_ms")
+
+    def __init__(self, session_id: int, client_id: int, address: Address, now_ms: float) -> None:
+        self.session_id = session_id
+        self.client_id = client_id
+        self.address = address
+        self.last_seen_ms = now_ms
+
+    @property
+    def is_host(self) -> bool:
+        return self.client_id == 1
 
 
 class _SessionManager:
-    """Stores host and client address mappings per session.
+    """Sessions keyed by ID, each mapping client IDs to peers, plus an address index.
 
-    All methods are called exclusively from the relay processing thread and
-    are therefore not locked.
+    An address belongs to at most one peer and a client ID to at most one address.
     """
 
     def __init__(self) -> None:
-        self._sessions: dict[int, _Session] = {}
-        # Reverse lookups
-        self._peer_to_session: dict[tuple[str, int], int] = {}
-        self._peer_to_client_id: dict[tuple[str, int], int] = {}
+        self._sessions: dict[int, dict[int, _Peer]] = {}
+        self._by_address: dict[Address, _Peer] = {}
 
-    def register_host(self, session_id: int, addr: tuple[str, int]) -> None:
-        """Create a new session with *addr* as the host (client ID 1)."""
-        session = _Session()
-        session.peers[1] = addr
-        self._sessions[session_id] = session
-        self._peer_to_session[addr] = session_id
-        self._peer_to_client_id[addr] = 1
+    def has_session(self, session_id: int) -> bool:
+        return session_id in self._sessions
 
-    def register_peer(self, session_id: int, client_id: int, addr: tuple[str, int]) -> None:
-        """Add a new peer to an existing session."""
-        session = self._sessions.get(session_id)
-        if session is None:
-            return
-        session.peers[client_id] = addr
-        self._peer_to_session[addr] = session_id
-        self._peer_to_client_id[addr] = client_id
-        session.last_activity = time.monotonic()
+    def host(self, session_id: int) -> _Peer | None:
+        members = self._sessions.get(session_id)
+        return members.get(1) if members else None
 
-    def remove_peer(self, addr: tuple[str, int]) -> None:
-        """Remove *addr* from its session; tears down the whole session if it was the host."""
-        session_id = self._peer_to_session.pop(addr, None)
-        if session_id is None:
-            return
-        client_id = self._peer_to_client_id.pop(addr, None)
-        if client_id is None:
-            return
-        session = self._sessions.get(session_id)
-        if session is None:
-            return
-        session.peers.pop(client_id, None)
-        if client_id == 1:
-            # Host left — tear down the whole session.
-            for peer_addr in list(session.peers.values()):
-                self._peer_to_session.pop(peer_addr, None)
-                self._peer_to_client_id.pop(peer_addr, None)
-            del self._sessions[session_id]
+    def member(self, session_id: int, client_id: int) -> _Peer | None:
+        members = self._sessions.get(session_id)
+        return members.get(client_id) if members else None
 
-    def get_host(self, session_id: int) -> tuple[str, int] | None:
-        """Return the host address for *session_id*, or ``None``."""
-        session = self._sessions.get(session_id)
-        return session.peers.get(1) if session else None
+    def peer_at(self, address: Address) -> _Peer | None:
+        return self._by_address.get(address)
 
-    def get_peer_address(self, session_id: int, client_id: int) -> tuple[str, int] | None:
-        """Return the address of *client_id* in *session_id*, or ``None``."""
-        session = self._sessions.get(session_id)
-        return session.peers.get(client_id) if session else None
-
-    def get_all_peers_except(
-        self, session_id: int, exclude: tuple[str, int]
-    ) -> list[tuple[str, int]]:
-        """Return all peer addresses in *session_id* except *exclude*."""
-        session = self._sessions.get(session_id)
-        if session is None:
+    def members(self, session_id: int) -> list[_Peer]:
+        """Members of the session ordered by client ID (host first)."""
+        members = self._sessions.get(session_id)
+        if not members:
             return []
-        return [addr for addr in session.peers.values() if addr != exclude]
+        return [members[cid] for cid in sorted(members)]
 
-    def get_session_for_peer(self, addr: tuple[str, int]) -> int | None:
-        """Return the session ID that *addr* belongs to, or ``None``."""
-        return self._peer_to_session.get(addr)
-
-    def get_client_count(self, session_id: int) -> int:
-        """Return the number of connected clients (not counting the host)."""
-        session = self._sessions.get(session_id)
-        if session is None:
+    def client_count(self, session_id: int) -> int:
+        members = self._sessions.get(session_id)
+        if not members:
             return 0
-        return max(0, len(session.peers) - 1)
+        return len(members) - (1 if 1 in members else 0)
 
-    def update_last_seen(self, addr: tuple[str, int]) -> None:
-        """Refresh the last-activity timestamp for the session owning *addr*."""
-        session_id = self._peer_to_session.get(addr)
-        if session_id is None:
+    def total_clients(self) -> int:
+        return sum(self.client_count(sid) for sid in self._sessions)
+
+    def register_host(self, session_id: int, address: Address, now_ms: float) -> None:
+        host = _Peer(session_id, 1, address, now_ms)
+        self._sessions[session_id] = {1: host}
+        self._by_address[address] = host
+
+    def bind(self, session_id: int, client_id: int, address: Address, now_ms: float) -> None:
+        """Bind *client_id* to *address*, replacing any earlier binding of either."""
+        members = self._sessions.get(session_id)
+        if members is None:
             return
-        session = self._sessions.get(session_id)
-        if session:
-            session.last_activity = time.monotonic()
+        at_address = self._by_address.get(address)
+        if at_address is not None:
+            self.remove(at_address)
+        previous = members.get(client_id)
+        if previous is not None:
+            self.remove(previous)
+        peer = _Peer(session_id, client_id, address, now_ms)
+        members[client_id] = peer
+        self._by_address[address] = peer
 
-    def update_peer_address(
-        self, session_id: int, client_id: int, new_addr: tuple[str, int]
-    ) -> None:
-        """Remap *client_id* in *session_id* to *new_addr* (used during reconnect)."""
-        session = self._sessions.get(session_id)
-        if session is None:
-            return
-        old_addr = session.peers.get(client_id)
-        if old_addr is not None:
-            self._peer_to_session.pop(old_addr, None)
-            self._peer_to_client_id.pop(old_addr, None)
-        session.peers[client_id] = new_addr
-        self._peer_to_session[new_addr] = session_id
-        self._peer_to_client_id[new_addr] = client_id
+    def remove(self, peer: _Peer) -> None:
+        members = self._sessions.get(peer.session_id)
+        if members is not None and members.get(peer.client_id) is peer:
+            del members[peer.client_id]
+        if self._by_address.get(peer.address) is peer:
+            del self._by_address[peer.address]
 
-    def remove_stale(self, threshold_ms: int) -> None:
-        """Evict sessions whose last activity exceeds *threshold_ms* milliseconds."""
-        now = time.monotonic()
-        threshold_s = threshold_ms / 1000.0
-        stale = [
-            sid
-            for sid, session in self._sessions.items()
-            if now - session.last_activity > threshold_s
-        ]
-        for sid in stale:
-            session = self._sessions.pop(sid)
-            for addr in session.peers.values():
-                self._peer_to_session.pop(addr, None)
-                self._peer_to_client_id.pop(addr, None)
+    def remove_session(self, session_id: int) -> list[_Peer]:
+        members = self.members(session_id)
+        self._sessions.pop(session_id, None)
+        for p in members:
+            if self._by_address.get(p.address) is p:
+                del self._by_address[p.address]
+        return members
+
+    def touch(self, address: Address, now_ms: float) -> None:
+        peer = self._by_address.get(address)
+        if peer is not None:
+            peer.last_seen_ms = now_ms
+
+    def stale_peers(self, now_ms: float, threshold_ms: int) -> list[_Peer]:
+        """Peers silent for longer than *threshold_ms*: hosts first, then clients."""
+        hosts: list[_Peer] = []
+        clients: list[_Peer] = []
+        for sid in list(self._sessions):
+            for p in self.members(sid):
+                if now_ms - p.last_seen_ms > threshold_ms:
+                    (hosts if p.is_host else clients).append(p)
+        return hosts + clients

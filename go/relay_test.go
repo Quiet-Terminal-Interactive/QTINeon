@@ -2,6 +2,7 @@ package qtineon
 
 import (
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -241,4 +242,22 @@ func TestRelayExcessPacketsDropped(t *testing.T) {
 	if !relay.IsRunning() {
 		t.Error("relay should still be running after excess packets")
 	}
+}
+
+// recorder collects values from callbacks running on another goroutine.
+type recorder[T any] struct {
+	mu     sync.Mutex
+	values []T
+}
+
+func (r *recorder[T]) add(v T) {
+	r.mu.Lock()
+	r.values = append(r.values, v)
+	r.mu.Unlock()
+}
+
+func (r *recorder[T]) get() []T {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]T(nil), r.values...)
 }

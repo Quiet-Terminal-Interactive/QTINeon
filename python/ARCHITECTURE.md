@@ -1,97 +1,50 @@
-# Architecture — Python
+# Architecture: Python
 
-This document covers the Python implementation internals. For the protocol topology, session lifecycle, and handshake sequences see [ARCHITECTURE.md](../ARCHITECTURE.md).
+This document covers how the Python implementation is organised. What the relay, host and client do (lifecycle, routing, admission, reliable delivery, error handling) is specified once, for all five implementations, in the root [ARCHITECTURE.md](../ARCHITECTURE.md). The wire format is in [PROTOCOL.md](../PROTOCOL.md) and the options in [CONFIGURATION.md](CONFIGURATION.md).
 
-## Component Responsibilities
+## Layout
 
-### NeonRelay
+| Module             | Contents                                                        |
+| ------------------ | --------------------------------------------------------------- |
+| `relay.py`         | `NeonRelay`: loop, routing, pending connects and reconnects     |
+| `host.py`          | `NeonHost`: admission, client table, reservations, keepalive    |
+| `client.py`        | `NeonClient`: handshake, keepalive, reconnect                   |
+| `_lifecycle.py`    | `State` and the `Lifecycle` base class                          |
+| `_socket.py`       | `NeonSocket`: UDP socket with discard rules and DTLS            |
+| `_protocol.py`     | `NeonPacket`, `PacketHeader`, payload dataclasses; strict codec |
+| `_ack.py`          | `AckTracker`, `DuplicateFilter`                                 |
+| `_registry.py`     | `GamePacketRegistry`                                            |
+| `_session.py`      | `SessionManager`                                                |
+| `_rate_limiter.py` | `RateLimiter`                                                   |
+| `_config.py`       | `NeonConfig`, validated keyword-only options                    |
+| `dtls.py`          | `DtlsConfig`                                                    |
+| `_openssl.py`      | ctypes bindings to the system OpenSSL 3, used for DTLS          |
 
-Routes packets by destination ID. Handles `HOST_REGISTER`, `CONNECT_REQUEST`, `CONNECT_ACCEPT`, `RECONNECT_REQUEST`, and `DISCONNECT_NOTICE` directly; all other valid packets are routed opaquely.
+Everything public is re-exported from `qti_neon`; `qti_neon.__version__` is the library version.
 
-- `_SessionManager` — stores host and client address mappings per session
-- `_RateLimiter` — per-source token-bucket rate enforcement
-- `pending_connections` — dict of in-flight connect requests keyed by source address
-- `pending_by_session` — FIFO queue of pending client addresses per session
-- `pending_reconnects` — dict of pending reconnect entries keyed by `"sessionId:clientId"`
+## Threading model
 
-### NeonHost
-
-- Assigns client IDs via an atomically incremented counter (starts at 2; host is 1)
-- Reserves client names via a dict with lock-guarded `setdefault`
-- Generates cryptographically random session tokens via `secrets.token_bytes(8)`
-- Sends `SESSION_CONFIG` reliably, tracked by `_AckStateMachine`
-- Maintains `connected_clients` and `disconnected_clients` dicts guarded by `threading.Lock`
-
-### NeonClient
-
-- Performs a blocking handshake loop using `socket.settimeout()`
-- Stores session token, client ID, and session ID as `threading.Lock`-guarded fields
-- Drives the packet loop via `run()` or application-controlled `process_packets()`
-- Recreates the underlying `_NeonSocket` on reconnect if the original is closed
-
-## Threading Model
-
-All three components are designed for a single dedicated thread:
+Each component is driven by one thread:
 
 ```python
-import threading
-
 threading.Thread(target=relay.start_and_run, daemon=True).start()
-threading.Thread(target=host.start_and_run, daemon=True).start()
-threading.Thread(target=client.run, daemon=True).start()
 ```
 
-The processing loops sleep between iterations (`relay_main_loop_sleep_ms`, `host_processing_loop_sleep_ms`, `client_processing_loop_sleep_ms`). The UDP socket is used in non-blocking mode (`setblocking(False)`) during the processing loop; blocking semantics during handshakes are emulated with `socket.settimeout()`.
+`start_and_run()` (relay, host) and `run()` (client) loop on the calling thread. An application that owns its own loop calls `process_packets()` instead. Sending methods and `close()` are safe from any thread: the host guards its client tables with a lock, sequence counters have their own lock, and the ACK tracker and duplicate filter are locked internally.
 
-Shared state visible to the application (connected clients map, session token, client ID) is guarded by `threading.Lock`. Internal relay state (`pending_connections`, `pending_by_session`, `pending_reconnects`) is only accessed from the single relay processing thread and is not locked.
+Sockets are non-blocking; receive timeouts use `socket.settimeout` for the single wait at the start of a loop step.
 
-## DTLS Implementation
+## Packet loop
 
-DTLS is relay-terminated. Each peer (`NeonHost` or `NeonClient`) maintains a separate DTLS session with the relay via `_NeonSocket`.
+Every loop step reads every queued datagram, handles each, then does its timed work: the relay evicts idle peers and expired pending entries, the host resends or fails tracked packets and pings, and the client pings and resends. It then sleeps `relay_main_loop_sleep_ms`, `host_processing_loop_sleep_ms` or `client_processing_loop_sleep_ms`. An exception from a callback is logged and the loop continues.
 
-```
-NeonClient ──── DTLS ────► NeonRelay ◄──── DTLS ──── NeonHost
-```
+## Reliable delivery
 
-When DTLS is enabled (`NeonConfig.dtls_config is not None`):
+Two shared pieces implement the reliable rules in the root ARCHITECTURE.md:
 
-- **Relay** calls `_NeonSocket.enable_server_dtls(cfg)` on startup, which wraps the raw UDP socket in a server-side `dtls.DtlsSocket`. Inbound DTLS handshakes from new peers are handled automatically.
-- **Host / Client** calls `_NeonSocket.perform_client_handshake(cfg, relay_addr, timeout_ms)` during startup, performing a blocking DTLS client-side handshake before sending `HOST_REGISTER` or `CONNECT_REQUEST`.
-- After the handshake, `_NeonSocket.send()` and `_NeonSocket.receive()` are transparent to the caller.
+- **ACK tracker** (`_ack.AckTracker`): pending packets keyed by sequence, each with its destination, bytes, send time and resend count. The loop asks it each step which packets to resend and which have failed. The host keeps one tracker for `SESSION_CONFIG` (`hostAckTimeoutMs`, `hostMaxAckRetries`) and one for game packets (`reliablePacketTimeoutMs`, `reliablePacketMaxRetries`); the client keeps one for game packets.
+- **Duplicate filter** (`_ack.DuplicateFilter`): the last 1024 acknowledged sequences per sender, used by `acknowledgePacket` to report duplicates.
 
-DTLS requires the optional `dtls` package: `pip install qti-neon[dtls]`.
+## DTLS
 
-`DtlsConfig` provides factory methods for constructing config objects:
-
-- `DtlsConfig.from_key_store(certfile, keyfile)` — relay server config (requires certificate + key)
-- `DtlsConfig.with_trust_store(cafile)` — production host/client config (trusts relay certificate)
-- `DtlsConfig.insecure_trust_all()` — development/test config (accepts any certificate)
-
-## Packet Processing Loop
-
-```python
-while self._running:
-    self._process_packets()        # drain inbound, handle each
-    self._check_pending_acks()     # host only — AckStateMachine
-    self._perform_cleanup()        # relay only — stale session eviction
-    self._check_auto_ping()        # client only
-    time.sleep(loop_sleep_ms / 1000)
-```
-
-## Key Classes
-
-| Class                   | Module          | Role                                                  |
-| ----------------------- | --------------- | ----------------------------------------------------- |
-| `NeonRelay`             | `relay`         | Relay processing loop and packet routing              |
-| `NeonHost`              | `host`          | Host processing loop and client lifecycle             |
-| `NeonClient`            | `client`        | Client processing loop and reconnect                  |
-| `_NeonSocket`           | `_socket`       | UDP socket wrapper with optional DTLS (internal)      |
-| `NeonConfig`            | `_config`       | Frozen configuration dataclass                        |
-| `DtlsConfig`            | `dtls`          | DTLS configuration with factory methods               |
-| `_SessionManager`       | `_session`      | Peer address map per session (relay-internal)         |
-| `ReliablePacketManager` | `_reliable`     | Opt-in reliable delivery for game packets             |
-| `_AckStateMachine`      | `_ack`          | Reliable delivery for `SESSION_CONFIG`                |
-| `_RateLimiter`          | `_rate_limiter` | Per-source token-bucket rate limiter (relay-internal) |
-| `GamePacketRegistry`    | `_registry`     | Registry of application-defined game packet types     |
-| `PacketType`            | `_protocol`     | Packet type byte constants                            |
-| `NeonPacket`            | `_protocol`     | Packet parsing and serialisation                      |
+With `dtls_config` set, `NeonSocket` keeps one OpenSSL DTLS session per peer, fed through memory BIOs. OpenSSL 3 is loaded from the system with `ctypes` (`_openssl.py`), binding the same functions the TypeScript implementation binds. The relay accepts handshakes from any new address; the host and client handshake with the relay in `_do_start()` before their first Neon packet.

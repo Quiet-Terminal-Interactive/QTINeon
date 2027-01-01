@@ -3,7 +3,8 @@ package com.quietterminal.neon.core;
 import java.util.Arrays;
 
 /**
- * A fully parsed Neon protocol packet consisting of a fixed 8-byte {@link PacketHeader}
+ * A fully parsed Neon protocol packet consisting of a fixed 8-byte
+ * {@link PacketHeader}
  * followed by a variable-length {@link PacketPayload}.
  */
 public record NeonPacket(PacketHeader header, PacketPayload payload) {
@@ -17,17 +18,20 @@ public record NeonPacket(PacketHeader header, PacketPayload payload) {
         return result;
     }
 
+    /**
+     * Parses a complete packet.
+     *
+     * @throws IllegalArgumentException if the header or payload is malformed, the
+     *                                  magic or
+     *                                  version is wrong, or the packet type is
+     *                                  reserved
+     */
     public static NeonPacket fromBytes(byte[] data) {
         if (data.length < PacketHeader.HEADER_SIZE) {
             throw new IllegalArgumentException("Packet too short: " + data.length);
         }
         PacketHeader header = PacketHeader.fromBytes(data);
         byte[] payloadBytes = Arrays.copyOfRange(data, PacketHeader.HEADER_SIZE, data.length);
-
-        PayloadDeserializer custom = PayloadRegistry.getDeserializer(header.packetType());
-        if (custom != null) {
-            return new NeonPacket(header, custom.fromBytes(payloadBytes));
-        }
 
         PacketPayload payload = switch (PacketType.fromByte(header.packetType())) {
             case CONNECT_REQUEST -> PacketPayload.ConnectRequest.fromBytes(payloadBytes);

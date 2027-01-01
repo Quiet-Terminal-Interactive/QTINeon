@@ -1,154 +1,199 @@
-## Low-level server socket for [NeonRelay].
+## Socket used by [NeonRelay]: one bound UDP port shared by every peer.
 ##
-## Multiplexes multiple peers over a single bound port using either plain UDP or DTLS.
-## Peers are identified by opaque string keys. In plain UDP mode the key is
-## [code]"ip:port"[/code]; in DTLS mode it is an instance-ID-based string assigned
-## after the handshake completes.
+## Peers are identified by [code]"ip:port"[/code] strings. Datagrams shorter than a header or
+## (with [member NeonConfig.enforce_buffer_size]) longer than [member NeonConfig.buffer_size]
+## are discarded. With DTLS, every peer must complete a handshake; plaintext is discarded.
 
 const _Proto = preload("res://addons/qti_neon/_protocol.gd")
 
-var _udp_server: UDPServer = null
+## Kernel receive buffer requested for the socket (4 MiB).
+const RECEIVE_BUFFER_BYTES := 4 * 1024 * 1024
+
+var _config: NeonConfig
+var _udp: PacketPeerUDP = null
+var _server: UDPServer = null
 var _dtls_server: DTLSServer = null
-var _dtls_enabled: bool = false
-var _udp_peers: Dictionary = {}
-var _dtls_handshaking: Array = []
+var _handshaking: Dictionary = {}
 var _dtls_peers: Dictionary = {}
+## Time.get_ticks_msec() of the last activity per DTLS address: the handshake start, then every
+## packet received.
+var _last_active: Dictionary = {}
+var _inbound: Array = []
 
 
-## Binds the socket to [param port].
-##
-## If [param dtls_cfg] is not [code]null[/code], DTLS is enabled using its server-mode
-## TLS options. Returns a Godot [Error] code.
-func bind(port: int, dtls_cfg: DtlsConfig) -> Error:
-	_udp_server = UDPServer.new()
-	var err := _udp_server.listen(port)
-	if err != OK:
-		return err
+func _init(config: NeonConfig) -> void:
+	_config = config
 
-	if dtls_cfg != null:
-		_dtls_enabled = true
-		_dtls_server = DTLSServer.new()
-		var tls_opts := dtls_cfg.build_tls_options()
-		err = _dtls_server.setup(tls_opts)
+
+## Binds to [param bind_address] on [member NeonConfig.relay_port]. Returns an empty string on success.
+func bind(bind_address: String) -> String:
+	var ip := bind_address
+	if not ip.is_valid_ip_address():
+		ip = IP.resolve_hostname(bind_address, IP.TYPE_IPV4)
+		if ip.is_empty():
+			return "cannot resolve bind address '%s'" % bind_address
+	if _config.dtls_config == null:
+		_udp = PacketPeerUDP.new()
+		var err := _udp.bind(_config.relay_port, ip, RECEIVE_BUFFER_BYTES)
 		if err != OK:
-			_udp_server.stop()
-			return err
-
-	return OK
-
-## Receives all available packets from all connected peers.
-##
-## Returns an [code]Array[/code] of [code]{"data": PackedByteArray, "peer_key": String}[/code]
-## dictionaries, one per packet. Packets shorter than the protocol header or exactly equal
-## to [param buffer_size] (when [param enforce_buffer_size] is [code]true[/code]) are dropped.
-func receive_all(buffer_size: int, enforce_buffer_size: bool) -> Array:
-	if _dtls_enabled:
-		return _receive_dtls(buffer_size, enforce_buffer_size)
-	return _receive_plain(buffer_size, enforce_buffer_size)
-
-
-func _receive_plain(buffer_size: int, enforce: bool) -> Array:
-	_udp_server.poll()
-
-	while _udp_server.is_connection_available():
-		var peer: PacketPeerUDP = _udp_server.take_connection()
-		var key := peer.get_packet_ip() + ":" + str(peer.get_packet_port())
-		if not _udp_peers.has(key):
-			_udp_peers[key] = peer
-
-	var result: Array = []
-	for key in _udp_peers.keys():
-		var peer: PacketPeerUDP = _udp_peers[key]
-		while peer.get_available_packet_count() > 0:
-			var data: PackedByteArray = peer.get_packet()
-			if enforce and data.size() == buffer_size:
-				continue
-			if data.size() < _Proto.HEADER_SIZE:
-				continue
-			result.append({"data": data, "peer_key": key})
-	return result
+			_udp = null
+			return "bind failed on port %d: %s" % [_config.relay_port, error_string(err)]
+		return ""
+	_server = UDPServer.new()
+	_server.max_pending_connections = maxi(16, _config.max_pending_connections)
+	var err2 := _server.listen(_config.relay_port, ip)
+	if err2 != OK:
+		_server = null
+		return "bind failed on port %d: %s" % [_config.relay_port, error_string(err2)]
+	_dtls_server = DTLSServer.new()
+	err2 = _dtls_server.setup(_config.dtls_config.build_tls_options())
+	if err2 != OK:
+		_server.stop()
+		_server = null
+		return "DTLS setup failed: %s" % error_string(err2)
+	return ""
 
 
-func _receive_dtls(buffer_size: int, enforce: bool) -> Array:
-	_udp_server.poll()
+## Returns the bound local port.
+func local_port() -> int:
+	if _udp != null:
+		return _udp.get_local_port()
+	if _server != null:
+		return _server.get_local_port()
+	return 0
 
-	while _udp_server.is_connection_available():
-		var udp_peer: PacketPeerUDP = _udp_server.take_connection()
-		var dtls_peer: PacketPeerDTLS = _dtls_server.take_connection(udp_peer)
-		_dtls_handshaking.append(dtls_peer)
 
-	var graduated: Array = []
-	var failed: Array = []
-	for peer in _dtls_handshaking:
+## Returns the next well-formed packet as [code]{"packet": Dictionary, "source": String}[/code],
+## or an empty [Dictionary] if none is waiting.
+func receive_packet() -> Dictionary:
+	while true:
+		var raw := _receive_raw()
+		if raw.is_empty():
+			return {}
+		var data: PackedByteArray = raw["data"]
+		if data.size() < _Proto.HEADER_SIZE:
+			continue
+		if _config.enforce_buffer_size and data.size() > _config.buffer_size:
+			continue
+		var packet := _Proto.decode_packet(data)
+		if packet.is_empty():
+			continue
+		return {"packet": packet, "source": raw["source"]}
+	return {}
+
+
+func _receive_raw() -> Dictionary:
+	if _udp != null:
+		if _udp.get_available_packet_count() == 0:
+			return {}
+		var data := _udp.get_packet()
+		return {"data": data, "source": "%s:%d" % [_udp.get_packet_ip(), _udp.get_packet_port()]}
+	if _server == null:
+		return {}
+	if _inbound.is_empty():
+		_poll_dtls()
+	if _inbound.is_empty():
+		return {}
+	return _inbound.pop_front()
+
+
+func _poll_dtls() -> void:
+	_server.poll()
+	while _server.is_connection_available():
+		var udp_peer := _server.take_connection()
+		var key := "%s:%d" % [udp_peer.get_packet_ip(), udp_peer.get_packet_port()]
+		var dtls_peer := _dtls_server.take_connection(udp_peer)
+		if dtls_peer.get_status() == PacketPeerDTLS.STATUS_HANDSHAKING:
+			_handshaking[key] = dtls_peer
+			_last_active[key] = Time.get_ticks_msec()
+		else:
+			udp_peer.close()
+	for key in _handshaking.keys():
+		var peer: PacketPeerDTLS = _handshaking[key]
 		peer.poll()
 		match peer.get_status():
 			PacketPeerDTLS.STATUS_CONNECTED:
-				graduated.append(peer)
-			PacketPeerDTLS.STATUS_ERROR, PacketPeerDTLS.STATUS_DISCONNECTED:
-				failed.append(peer)
-	for peer in failed:
-		_dtls_handshaking.erase(peer)
-	for peer in graduated:
-		_dtls_handshaking.erase(peer)
-		var key := "dtls:" + str(peer.get_instance_id())
-		_dtls_peers[key] = peer
-
-	var result: Array = []
-	var dead_keys: Array = []
+				_handshaking.erase(key)
+				_dtls_peers[key] = peer
+			PacketPeerDTLS.STATUS_HANDSHAKING:
+				pass
+			_:
+				_handshaking.erase(key)
+				_last_active.erase(key)
 	for key in _dtls_peers.keys():
 		var peer: PacketPeerDTLS = _dtls_peers[key]
 		peer.poll()
 		if peer.get_status() != PacketPeerDTLS.STATUS_CONNECTED:
-			dead_keys.append(key)
+			_dtls_peers.erase(key)
+			_last_active.erase(key)
 			continue
 		while peer.get_available_packet_count() > 0:
-			var data: PackedByteArray = peer.get_packet()
-			if enforce and data.size() == buffer_size:
-				continue
-			if data.size() < _Proto.HEADER_SIZE:
-				continue
-			result.append({"data": data, "peer_key": key})
-	for key in dead_keys:
-		_dtls_peers.erase(key)
-
-	return result
+			_last_active[key] = Time.get_ticks_msec()
+			_inbound.append({"data": peer.get_packet(), "source": key})
 
 
-## Sends [param data] to the peer identified by [param peer_key].
-##
-## Returns a Godot [Error] code. Returns [code]ERR_DOES_NOT_EXIST[/code] if the peer
-## is not tracked.
-func send(data: PackedByteArray, peer_key: String) -> Error:
-	if _dtls_enabled:
-		if not _dtls_peers.has(peer_key):
-			return ERR_DOES_NOT_EXIST
-		return (_dtls_peers[peer_key] as PacketPeerDTLS).put_packet(data)
-	else:
-		if not _udp_peers.has(peer_key):
-			return ERR_DOES_NOT_EXIST
-		return (_udp_peers[peer_key] as PacketPeerUDP).put_packet(data)
-
-## Returns the peer key for a given IP and port (plain UDP mode only).
-func peer_key_for(ip: String, port: int) -> String:
-	return ip + ":" + str(port)
+## Sends [param data] to [param address] ([code]"ip:port"[/code]). Returns a Godot [Error] code.
+func send(data: PackedByteArray, address: String) -> Error:
+	if _udp != null:
+		var colon := address.rfind(":")
+		_udp.set_dest_address(address.left(colon), address.substr(colon + 1).to_int())
+		return _udp.put_packet(data)
+	if _dtls_peers.has(address):
+		return (_dtls_peers[address] as PacketPeerDTLS).put_packet(data)
+	return ERR_DOES_NOT_EXIST
 
 
-## Removes a peer from the tracking table.
-## [param peer_key] The key returned in a previous [method receive_all] result.
-func remove_peer(peer_key: String) -> void:
-	if _dtls_enabled:
-		_dtls_peers.erase(peer_key)
-	else:
-		_udp_peers.erase(peer_key)
+## Encodes and sends a packet. Returns a Godot [Error] code.
+func send_packet(type_byte: int, sequence: int, sender: int, dest: int, payload: Dictionary,
+		address: String) -> Error:
+	var data := _Proto.encode_packet(type_byte, sequence, sender, dest, payload)
+	if data.is_empty():
+		return ERR_INVALID_DATA
+	return send(data, address)
 
 
-## Closes the socket and clears all peer state.
-func stop() -> void:
-	_dtls_handshaking.clear()
+## Forgets the DTLS session with [param address], so the peer must handshake again.
+func remove_dtls_session(address: String) -> void:
+	if _dtls_peers.has(address):
+		(_dtls_peers[address] as PacketPeerDTLS).disconnect_from_peer()
+		_dtls_peers.erase(address)
+	if _handshaking.has(address):
+		(_handshaking[address] as PacketPeerDTLS).disconnect_from_peer()
+		_handshaking.erase(address)
+	_last_active.erase(address)
+
+
+## Discards DTLS sessions, handshaking or established, that have received nothing for
+## [param idle_ms] milliseconds. The relay calls this on every cleanup pass. Returns how many
+## were discarded.
+func expire_dtls_sessions(idle_ms: int) -> int:
+	var cutoff := Time.get_ticks_msec() - idle_ms
+	var stale: Array = []
+	for key in _last_active:
+		if _last_active[key] < cutoff:
+			stale.append(key)
+	for key in stale:
+		remove_dtls_session(key)
+	return stale.size()
+
+
+## Closes the socket.
+func close() -> void:
+	for peer in _dtls_peers.values():
+		(peer as PacketPeerDTLS).disconnect_from_peer()
 	_dtls_peers.clear()
-	_udp_peers.clear()
-	if _dtls_server != null:
-		_dtls_server = null
-	if _udp_server != null:
-		_udp_server.stop()
-		_udp_server = null
+	_handshaking.clear()
+	_last_active.clear()
+	_inbound.clear()
+	_dtls_server = null
+	if _server != null:
+		_server.stop()
+		_server = null
+	if _udp != null:
+		_udp.close()
+		_udp = null
+
+
+## Returns [code]true[/code] if the socket is closed.
+func is_closed() -> bool:
+	return _udp == null and _server == null

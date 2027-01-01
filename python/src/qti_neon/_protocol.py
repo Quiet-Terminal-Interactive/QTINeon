@@ -20,22 +20,61 @@ VERSION: int = 0x01
 HEADER_SIZE: int = 8
 """Fixed byte length of every packet header."""
 
-_MAX_NAME_LENGTH: int = 64
-_MAX_DESCRIPTION_LENGTH: int = 256
-_MAX_PACKET_COUNT: int = 100
+MAX_NAME_LENGTH: int = 64
+"""Maximum UTF-8 byte length of a player name or packet type name."""
+
+MAX_REASON_LENGTH: int = 256
+"""Maximum UTF-8 byte length of a `ConnectDeny` reason."""
+
+MAX_DESCRIPTION_LENGTH: int = 255
+"""Maximum UTF-8 byte length of a packet type description."""
+
+MAX_ENTRY_COUNT: int = 100
+"""Maximum number of entries in a `PacketTypeRegistry` or sequences in an `Ack`."""
 
 # Header struct: magic(H) version(B) type(B) sequence(H) clientId(B) destId(B)
 _HEADER_STRUCT = struct.Struct("<HBBHBB")
 
 
-def _sanitize(s: str) -> str:
-    return "".join(c for c in s if 32 <= ord(c) != 127).strip()
+def is_valid_name(name: str) -> bool:
+    """Return ``True`` if *name* is acceptable as a player name.
+
+    A valid name is 1–64 UTF-8 bytes, contains no control characters
+    (below U+0020, or U+007F) and has no leading or trailing space.
+    """
+    if not isinstance(name, str) or not name:
+        return False
+    try:
+        encoded = name.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    if len(encoded) > MAX_NAME_LENGTH:
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+        return False
+    return name[0] != " " and name[-1] != " "
 
 
-def _signed16(n: int) -> int:
-    """Interpret *n* (0–65535) as a signed 16-bit integer."""
-    n &= 0xFFFF
-    return n - 0x10000 if n >= 0x8000 else n
+def _encode(s: str, minimum: int, maximum: int, what: str) -> bytes:
+    try:
+        data = s.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"{what} is not valid Unicode") from exc
+    if not minimum <= len(data) <= maximum:
+        raise ValueError(f"{what} must be {minimum}-{maximum} UTF-8 bytes, got {len(data)}")
+    return data
+
+
+def _decode(data: bytes, what: str) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{what} is not valid UTF-8") from exc
+
+
+def _require_count(count: int, what: str) -> None:
+    if count > MAX_ENTRY_COUNT:
+        raise ValueError(f"Too many {what}: {count}")
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +120,7 @@ class PacketType(IntEnum):
         Any value ``>= 0x10`` returns `GAME_PACKET`.
 
         Raises:
-            ValueError: for reserved values with no mapping.
+            ValueError: for ``0x00`` and the reserved values ``0x07``–``0x0A``.
         """
         if b >= 0x10:
             return cls.GAME_PACKET
@@ -157,11 +196,14 @@ class PacketHeader:
         """Parse from the first 8 bytes of *data*.
 
         Raises:
-            ValueError: if *data* is too short or the magic is invalid.
+            ValueError: if *data* is too short, the magic is invalid or the
+                version is not `VERSION`.
         """
         if len(data) < HEADER_SIZE:
             raise ValueError(f"Buffer too short for header: {len(data)}")
         magic, version, packet_type, sequence, client_id, dest_id = _HEADER_STRUCT.unpack_from(data)
+        if magic == MAGIC and version != VERSION:
+            raise ValueError(f"Unsupported protocol version: {version}")
         return cls(magic, version, packet_type, sequence, client_id, dest_id)
 
 
@@ -179,14 +221,14 @@ class ConnectRequest:
     client_version: int
     """Protocol version the client is running."""
     name: str
-    """Player display name (1–64 printable ASCII characters)."""
+    """Player display name (1–64 UTF-8 bytes; see `is_valid_name`)."""
     session_id: int
     """Session to join."""
     game_id: int
     """Application-defined game identifier."""
 
     def to_bytes(self) -> bytes:
-        name_bytes = self.name.encode("utf-8")
+        name_bytes = _encode(self.name, 1, MAX_NAME_LENGTH, "Name")
         buf = struct.pack(
             f"<BH{len(name_bytes)}sii",
             self.client_version,
@@ -202,12 +244,12 @@ class ConnectRequest:
         if len(data) < 3:
             raise ValueError("ConnectRequest too short")
         version, name_len = struct.unpack_from("<BH", data)
-        if name_len < 1 or name_len > _MAX_NAME_LENGTH:
+        if name_len < 1 or name_len > MAX_NAME_LENGTH:
             raise ValueError(f"Invalid name length: {name_len}")
         offset = 3
         if len(data) < offset + name_len + 8:
             raise ValueError("ConnectRequest truncated")
-        name = data[offset : offset + name_len].decode("utf-8")
+        name = _decode(data[offset : offset + name_len], "Name")
         session_id, game_id = struct.unpack_from("<ii", data, offset + name_len)
         return cls(version, name, session_id, game_id)
 
@@ -252,7 +294,7 @@ class ConnectDeny:
     """Human-readable denial reason."""
 
     def to_bytes(self) -> bytes:
-        reason_bytes = self.reason.encode("utf-8")
+        reason_bytes = _encode(self.reason, 1, MAX_REASON_LENGTH, "Reason")
         return struct.pack(f"<H{len(reason_bytes)}s", len(reason_bytes), reason_bytes)
 
     @classmethod
@@ -260,11 +302,11 @@ class ConnectDeny:
         if len(data) < 2:
             raise ValueError("ConnectDeny too short")
         (reason_len,) = struct.unpack_from("<H", data)
-        if reason_len < 1 or reason_len > _MAX_DESCRIPTION_LENGTH:
+        if reason_len < 1 or reason_len > MAX_REASON_LENGTH:
             raise ValueError(f"Invalid reason length: {reason_len}")
         if len(data) < 2 + reason_len:
             raise ValueError("ConnectDeny truncated")
-        reason = data[2 : 2 + reason_len].decode("utf-8")
+        reason = _decode(data[2 : 2 + reason_len], "Reason")
         return cls(reason)
 
 
@@ -307,8 +349,8 @@ class PacketTypeEntry:
     """Longer description for debugging and tooling."""
 
     def to_bytes(self) -> bytes:
-        name_bytes = self.name.encode("utf-8")
-        desc_bytes = self.description.encode("utf-8")
+        name_bytes = _encode(self.name, 0, MAX_NAME_LENGTH, "Packet type name")
+        desc_bytes = _encode(self.description, 0, MAX_DESCRIPTION_LENGTH, "Packet type description")
         return struct.pack(
             f"<BB{len(name_bytes)}sB{len(desc_bytes)}s",
             self.packet_id,
@@ -324,12 +366,12 @@ class PacketTypeEntry:
             raise ValueError("PacketTypeEntry too short")
         packet_id = data[offset]
         name_len = data[offset + 1]
-        if name_len > _MAX_NAME_LENGTH:
+        if name_len > MAX_NAME_LENGTH:
             raise ValueError(f"PacketTypeEntry name too long: {name_len}")
         offset += 2
         if len(data) - offset < name_len:
             raise ValueError("PacketTypeEntry name truncated")
-        name = data[offset : offset + name_len].decode("utf-8")
+        name = _decode(data[offset : offset + name_len], "Packet type name")
         offset += name_len
         if len(data) - offset < 1:
             raise ValueError("PacketTypeEntry truncated at descLen")
@@ -337,7 +379,7 @@ class PacketTypeEntry:
         offset += 1
         if len(data) - offset < desc_len:
             raise ValueError("PacketTypeEntry description truncated")
-        desc = data[offset : offset + desc_len].decode("utf-8")
+        desc = _decode(data[offset : offset + desc_len], "Packet type description")
         return cls(packet_id, name, desc), offset + desc_len
 
 
@@ -352,6 +394,7 @@ class PacketTypeRegistry:
     """Registered packet type entries."""
 
     def to_bytes(self) -> bytes:
+        _require_count(len(self.entries), "packet type entries")
         encoded = [e.to_bytes() for e in self.entries]
         header = struct.pack("<H", len(self.entries))
         return header + b"".join(encoded)
@@ -361,8 +404,7 @@ class PacketTypeRegistry:
         if len(data) < 2:
             raise ValueError("PacketTypeRegistry too short")
         (count,) = struct.unpack_from("<H", data)
-        if count > _MAX_PACKET_COUNT:
-            raise ValueError(f"Too many packet type entries: {count}")
+        _require_count(count, "packet type entries")
         entries: list[PacketTypeEntry] = []
         offset = 2
         for _ in range(count):
@@ -468,15 +510,17 @@ class Ack:
     """Sequence numbers being acknowledged."""
 
     def to_bytes(self) -> bytes:
-        return struct.pack(f"<H{len(self.sequences)}H", len(self.sequences), *self.sequences)
+        _require_count(len(self.sequences), "ack sequences")
+        return struct.pack(
+            f"<H{len(self.sequences)}H", len(self.sequences), *(s & 0xFFFF for s in self.sequences)
+        )
 
     @classmethod
     def from_bytes(cls, data: bytes) -> "Ack":
         if len(data) < 2:
             raise ValueError("Ack too short")
         (count,) = struct.unpack_from("<H", data)
-        if count > _MAX_PACKET_COUNT:
-            raise ValueError(f"Too many ack sequences: {count}")
+        _require_count(count, "ack sequences")
         if len(data) < 2 + count * 2:
             raise ValueError("Ack truncated")
         seqs = struct.unpack_from(f"<{count}H", data, 2)
@@ -572,8 +616,8 @@ class NeonPacket:
         """Parse a complete packet from *data*.
 
         Raises:
-            ValueError: if the data is too short, the magic is invalid, or a
-                payload field is malformed.
+            ValueError: if the data is too short, the magic or version is
+                invalid, the type is reserved, or a payload field is malformed.
         """
         if len(data) < HEADER_SIZE:
             raise ValueError(f"Packet too short: {len(data)}")

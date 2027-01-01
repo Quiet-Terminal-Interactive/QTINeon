@@ -1,7 +1,8 @@
 package com.quietterminal.neon.core;
 
 /**
- * A functional interface for consuming three arguments, analogous to {@link java.util.function.BiConsumer}.
+ * A functional interface for consuming three arguments, analogous to
+ * {@link java.util.function.BiConsumer}.
  *
  * @param <A> type of the first argument
  * @param <B> type of the second argument

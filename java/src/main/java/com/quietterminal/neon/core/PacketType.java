@@ -2,7 +2,8 @@ package com.quietterminal.neon.core;
 
 /**
  * Protocol packet types used in the Neon wire format.
- * Values {@code 0x10} and above are treated as {@link #GAME_PACKET} and are application-defined.
+ * Values {@code 0x10} and above are treated as {@link #GAME_PACKET} and are
+ * application-defined.
  */
 public enum PacketType {
     /** Client requesting to join a session ({@code 0x01}). */
@@ -11,7 +12,10 @@ public enum PacketType {
     CONNECT_ACCEPT((byte) 0x02),
     /** Relay or host denying a connection request ({@code 0x03}). */
     CONNECT_DENY((byte) 0x03),
-    /** Host delivering tick rate and max packet size to a client ({@code 0x04}). Delivered reliably. */
+    /**
+     * Host delivering tick rate and max packet size to a client ({@code 0x04}).
+     * Delivered reliably.
+     */
     SESSION_CONFIG((byte) 0x04),
     /** Host advertising registered game packet types ({@code 0x05}). */
     PACKET_TYPE_REGISTRY((byte) 0x05),
@@ -25,7 +29,10 @@ public enum PacketType {
     DISCONNECT_NOTICE((byte) 0x0D),
     /** Acknowledgement of reliably-delivered packets ({@code 0x0E}). */
     ACK((byte) 0x0E),
-    /** Client requesting to rejoin a session with a previously issued token ({@code 0x0F}). */
+    /**
+     * Client requesting to rejoin a session with a previously issued token
+     * ({@code 0x0F}).
+     */
     RECONNECT_REQUEST((byte) 0x0F),
     /** Application-defined game packet; any type byte {@code >= 0x10} maps here. */
     GAME_PACKET((byte) 0x10);
@@ -42,7 +49,8 @@ public enum PacketType {
     }
 
     /**
-     * Returns the {@code PacketType} for the given wire byte. Any value {@code >= 0x10} returns
+     * Returns the {@code PacketType} for the given wire byte. Any value
+     * {@code >= 0x10} returns
      * {@link #GAME_PACKET}.
      *
      * @throws IllegalArgumentException for reserved values with no mapping
@@ -67,7 +75,10 @@ public enum PacketType {
         };
     }
 
-    /** Returns {@code true} for all protocol-defined types, {@code false} for {@link #GAME_PACKET}. */
+    /**
+     * Returns {@code true} for all protocol-defined types, {@code false} for
+     * {@link #GAME_PACKET}.
+     */
     public boolean isCorePacket() {
         return this != GAME_PACKET;
     }

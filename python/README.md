@@ -17,14 +17,14 @@ Clients never communicate directly. The relay routes packets by destination ID i
 - Opt-in reliable delivery with retransmit and duplicate detection
 - Per-source rate limiting (100 pps default)
 - Auto-ping keepalive
-- Optional DTLS 1.2/1.3 encryption — relay-terminated, transparent to game code
+- Optional DTLS 1.2 encryption, relay-terminated and transparent to game code, with relay certificate verification
 - Zero game-specific logic in the relay or library
 
 ## Implementations
 
 Each language implementation lives in its own subdirectory at the repository root, alongside its generated documentation under `docs/<language>/`.
 
-All implementations conform to the same protocol spec — a client or host written in any language is fully interoperable with a relay or peer written in any other.
+All implementations are version 2.0.0 and behave identically: same options and defaults, same validation, same wire behaviour. A client or host written in any language is fully interoperable with a relay or peer written in any other, and the conformance suite checks it (see [Conformance](#conformance)).
 
 See [PROTOCOL.md](PROTOCOL.md) for the wire format specification that all implementations share.
 
@@ -46,9 +46,10 @@ API documentation for each implementation is generated from source and lives und
 <summary>Java</summary>
 
 ```java
-NeonConfig cfg = NeonConfig.defaults(); // relay port 7777
-NeonRelay relay = new NeonRelay("0.0.0.0", cfg);
-Thread.ofVirtual().start(relay::startAndRun);
+NeonRelay relay = new NeonRelay("0.0.0.0", NeonConfig.defaults()); // port 7777
+Thread.ofVirtual().start(() -> {
+    try { relay.startAndRun(); } catch (Exception e) { e.printStackTrace(); }
+});
 ```
 
 </details>
@@ -60,7 +61,7 @@ Thread.ofVirtual().start(relay::startAndRun);
 import threading
 from qti_neon import NeonRelay, NeonConfig
 
-relay = NeonRelay("0.0.0.0", NeonConfig())
+relay = NeonRelay("0.0.0.0", NeonConfig())  # port 7777
 threading.Thread(target=relay.start_and_run, daemon=True).start()
 ```
 
@@ -70,10 +71,10 @@ threading.Thread(target=relay.start_and_run, daemon=True).start()
 <summary>TypeScript</summary>
 
 ```typescript
-import { NeonRelay } from 'qti-neon';
+import { NeonRelay } from "qti-neon";
 
-const relay = new NeonRelay('0.0.0.0'); // relay port 7777
-await relay.start();
+const relay = new NeonRelay("0.0.0.0"); // port 7777
+void relay.startAndRun(); // resolves when the relay stops
 ```
 
 </details>
@@ -82,7 +83,7 @@ await relay.start();
 <summary>Godot</summary>
 
 ```gdscript
-var relay := NeonRelay.new("0.0.0.0")  # relay port 7777
+var relay := NeonRelay.new("0.0.0.0")  # port 7777
 var thread := Thread.new()
 thread.start(relay.start_and_run)
 ```
@@ -93,8 +94,10 @@ thread.start(relay.start_and_run)
 <summary>Go</summary>
 
 ```go
-cfg := qtineon.DefaultConfig() // relay port 7777
-relay, _ := qtineon.NewRelay("0.0.0.0", cfg)
+relay, err := qtineon.NewRelay("0.0.0.0", qtineon.DefaultConfig()) // port 7777
+if err != nil {
+    log.Fatal(err)
+}
 go relay.StartAndRun()
 ```
 
@@ -102,16 +105,18 @@ go relay.StartAndRun()
 
 ### 2. Start a host
 
+Game packet callbacks receive `(type, sender, payload, sequence)`.
+
 <details>
 <summary>Java</summary>
 
 ```java
-NeonHost host = new NeonHost(42, "relay.example.com:7777", cfg);
-host.setClientConnectCallback((id, name, sid) ->
-    System.out.println(name + " joined as " + (id & 0xFF)));
-host.setUnhandledPacketCallback((type, from, payload) ->
-    handleGamePacket(type, from));
-Thread.ofVirtual().start(() -> host.startAndRun());
+NeonHost host = new NeonHost(42, "relay.example.com:7777", NeonConfig.defaults());
+host.setClientConnectCallback((id, name, sid) -> System.out.println(name + " joined as " + (id & 0xFF)));
+host.setUnhandledPacketCallback((type, from, payload, seq) -> handleGamePacket(type, from, payload));
+Thread.ofVirtual().start(() -> {
+    try { host.startAndRun(); } catch (Exception e) { e.printStackTrace(); }
+});
 ```
 
 </details>
@@ -120,12 +125,11 @@ Thread.ofVirtual().start(() -> host.startAndRun());
 <summary>Python</summary>
 
 ```python
-import threading
 from qti_neon import NeonHost
 
-host = NeonHost(session_id=42, relay_address="relay.example.com:7777")
-host.set_client_connect_callback(lambda cid, name, sid: on_client_join(cid, name))
-host.set_unhandled_packet_callback(lambda ptype, sender, payload: handle_game_packet(ptype, sender))
+host = NeonHost(42, "relay.example.com:7777")
+host.set_client_connect_callback(lambda cid, name, sid: print(f"{name} joined as {cid}"))
+host.set_unhandled_packet_callback(lambda ptype, sender, payload, seq: handle_game_packet(ptype, sender, payload))
 threading.Thread(target=host.start_and_run, daemon=True).start()
 ```
 
@@ -135,12 +139,12 @@ threading.Thread(target=host.start_and_run, daemon=True).start()
 <summary>TypeScript</summary>
 
 ```typescript
-import { NeonHost } from 'qti-neon';
+import { NeonHost } from "qti-neon";
 
-const host = new NeonHost(42, 'relay.example.com:7777');
-host.setClientConnectCallback((id, name, sid) => onClientJoin(id, name));
-host.setUnhandledPacketCallback((type, from, payload) => handleGamePacket(type, from));
-await host.start();
+const host = new NeonHost(42, "relay.example.com:7777");
+host.setClientConnectCallback((id, name, sid) => console.log(`${name} joined as ${id}`));
+host.setUnhandledPacketCallback((type, from, payload, seq) => handleGamePacket(type, from, payload));
+void host.startAndRun();
 ```
 
 </details>
@@ -150,8 +154,9 @@ await host.start();
 
 ```gdscript
 var host := NeonHost.new(42, "relay.example.com:7777")
-host.set_client_connect_callback(func(id, name, sid): on_client_join(id, name))
-host.set_unhandled_packet_callback(func(type, from, payload): handle_game_packet(type, from))
+host.set_client_connect_callback(func(id: int, name: String, sid: int) -> void: print(name, " joined as ", id))
+host.set_unhandled_packet_callback(func(type: int, from: int, payload: PackedByteArray, seq: int) -> void:
+    handle_game_packet(type, from, payload))
 var thread := Thread.new()
 thread.start(host.start_and_run)
 ```
@@ -162,12 +167,15 @@ thread.start(host.start_and_run)
 <summary>Go</summary>
 
 ```go
-host, _ := qtineon.NewHost(42, "relay.example.com:7777", cfg)
+host, err := qtineon.NewHost(42, "relay.example.com:7777", qtineon.DefaultConfig())
+if err != nil {
+    log.Fatal(err)
+}
 host.SetClientConnectCallback(func(id uint8, name string, sid int32) {
     fmt.Println(name, "joined as", id)
 })
-host.SetUnhandledPacketCallback(func(ptype, from uint8, payload []byte) {
-    handleGamePacket(ptype, from)
+host.SetUnhandledPacketCallback(func(ptype, from uint8, payload []byte, seq uint16) {
+    handleGamePacket(ptype, from, payload)
 })
 go host.StartAndRun()
 ```
@@ -180,11 +188,9 @@ go host.StartAndRun()
 <summary>Java</summary>
 
 ```java
-NeonClient client = new NeonClient("player1", cfg);
-client.setSessionConfigCallback(sc ->
-    System.out.println("Tick rate: " + sc.tickRate()));
-client.setUnhandledPacketCallback((type, from, payload) ->
-    handleGamePacket(type, from));
+NeonClient client = new NeonClient("player1", NeonConfig.defaults());
+client.setSessionConfigCallback(sc -> System.out.println("Tick rate: " + sc.tickRate()));
+client.setUnhandledPacketCallback((type, from, payload, seq) -> handleGamePacket(type, from, payload));
 
 if (client.connect(42, "relay.example.com:7777")) {
     Thread.ofVirtual().start(client::run);
@@ -197,14 +203,13 @@ if (client.connect(42, "relay.example.com:7777")) {
 <summary>Python</summary>
 
 ```python
-import threading
 from qti_neon import NeonClient
 
 client = NeonClient("player1")
-client.set_session_config_callback(lambda sc: on_session_config(sc))
-client.set_unhandled_packet_callback(lambda ptype, sender, payload: handle_game_packet(ptype, sender))
+client.set_session_config_callback(lambda sc: print("Tick rate:", sc.tick_rate))
+client.set_unhandled_packet_callback(lambda ptype, sender, payload, seq: handle_game_packet(ptype, sender, payload))
 
-if client.connect(session_id=42, relay_address="relay.example.com:7777"):
+if client.connect(42, "relay.example.com:7777"):
     threading.Thread(target=client.run, daemon=True).start()
 ```
 
@@ -214,13 +219,15 @@ if client.connect(session_id=42, relay_address="relay.example.com:7777"):
 <summary>TypeScript</summary>
 
 ```typescript
-import { NeonClient } from 'qti-neon';
+import { NeonClient } from "qti-neon";
 
-const client = new NeonClient('player1');
-client.setSessionConfigCallback(sc => onSessionConfig(sc));
-client.setUnhandledPacketCallback((type, from, payload) => handleGamePacket(type, from));
+const client = new NeonClient("player1");
+client.setSessionConfigCallback((sc) => console.log("Tick rate:", sc.tickRate));
+client.setUnhandledPacketCallback((type, from, payload, seq) => handleGamePacket(type, from, payload));
 
-await client.connect(42, 'relay.example.com:7777');
+if (await client.connect(42, "relay.example.com:7777")) {
+  void client.run();
+}
 ```
 
 </details>
@@ -230,9 +237,12 @@ await client.connect(42, 'relay.example.com:7777');
 
 ```gdscript
 var client := NeonClient.new("player1")
-client.set_unhandled_packet_callback(func(type, from, payload): handle_game_packet(type, from))
+client.set_session_config_callback(func(sc: Dictionary) -> void: print("Tick rate: ", sc["tick_rate"]))
+client.set_unhandled_packet_callback(func(type: int, from: int, payload: PackedByteArray, seq: int) -> void:
+    handle_game_packet(type, from, payload))
 
-if client.connect(42, "relay.example.com:7777"):
+# join() is GDScript's name for connect(), which Object already defines.
+if client.join(42, "relay.example.com:7777"):
     var thread := Thread.new()
     thread.start(client.run)
 ```
@@ -243,12 +253,15 @@ if client.connect(42, "relay.example.com:7777"):
 <summary>Go</summary>
 
 ```go
-client, _ := qtineon.NewClient("player1", cfg)
+client, err := qtineon.NewClient("player1", qtineon.DefaultConfig())
+if err != nil {
+    log.Fatal(err)
+}
 client.SetSessionConfigCallback(func(sc qtineon.SessionConfig) {
     fmt.Println("Tick rate:", sc.TickRate)
 })
-client.SetUnhandledPacketCallback(func(ptype, from uint8, payload []byte) {
-    handleGamePacket(ptype, from)
+client.SetUnhandledPacketCallback(func(ptype, from uint8, payload []byte, seq uint16) {
+    handleGamePacket(ptype, from, payload)
 })
 
 if client.Connect(42, "relay.example.com:7777") {
@@ -260,12 +273,13 @@ if client.Connect(42, "relay.example.com:7777") {
 
 ### 4. Send a packet
 
+Game packet types are `0x10`-`0xFF`. Destination 0 broadcasts to the session, 1 is the host, and 2-254 are clients. Every send returns the packet's sequence number.
+
 <details>
 <summary>Java</summary>
 
 ```java
-byte[] data = encodePosition(x, y, z);
-client.sendPacket(data, PACKET_POSITION, (byte) 0); // 0 = broadcast
+int seq = client.sendPacket(encodePosition(x, y, z), (byte) 0x10, (byte) 0); // 0 = broadcast
 ```
 
 </details>
@@ -274,8 +288,7 @@ client.sendPacket(data, PACKET_POSITION, (byte) 0); // 0 = broadcast
 <summary>Python</summary>
 
 ```python
-data = encode_position(x, y, z)
-client.send_packet(data, PACKET_POSITION, dest_id=0)  # 0 = broadcast
+seq = client.send_packet(encode_position(x, y, z), 0x10, 0)  # 0 = broadcast
 ```
 
 </details>
@@ -284,8 +297,7 @@ client.send_packet(data, PACKET_POSITION, dest_id=0)  # 0 = broadcast
 <summary>TypeScript</summary>
 
 ```typescript
-const data = encodePosition(x, y, z);
-client.sendPacket(data, PACKET_POSITION, 0); // 0 = broadcast
+const seq = client.sendPacket(encodePosition(x, y, z), 0x10, 0); // 0 = broadcast
 ```
 
 </details>
@@ -294,8 +306,7 @@ client.sendPacket(data, PACKET_POSITION, 0); // 0 = broadcast
 <summary>Godot</summary>
 
 ```gdscript
-var data := encode_position(x, y, z)
-client.send_packet(data, PACKET_POSITION, 0)  # 0 = broadcast
+var seq := client.send_packet(encode_position(x, y, z), 0x10, 0)  # 0 = broadcast; -1 if refused
 ```
 
 </details>
@@ -304,21 +315,28 @@ client.send_packet(data, PACKET_POSITION, 0)  # 0 = broadcast
 <summary>Go</summary>
 
 ```go
-data := encodePosition(x, y, z)
-client.SendPacket(data, PacketPosition, 0) // 0 = broadcast
+seq, err := client.SendPacket(encodePosition(x, y, z), 0x10, 0) // 0 = broadcast
 ```
 
 </details>
 
-### 5. Reconnect after drop
+### 5. Reliable delivery
+
+`sendReliablePacket` resends a packet to one peer until that peer acknowledges it. The receiver calls `acknowledgePacket` from its game packet callback, which returns `false` for a duplicate. If no acknowledgement arrives after `reliablePacketMaxRetries` resends, the sender's delivery-failed callback fires.
 
 <details>
 <summary>Java</summary>
 
 ```java
-client.stop(); // or socket dies ungracefully
-// ...
-boolean ok = client.reconnect(); // uses stored session token
+host.setDeliveryFailedCallback(seq -> System.out.println("lost " + seq));
+host.sendReliablePacket(data, (byte) 0x11, clientId);
+
+// receiving client
+client.setUnhandledPacketCallback((type, from, payload, seq) -> {
+    try {
+        if (client.acknowledgePacket(from, seq)) apply(payload);
+    } catch (IOException e) { /* ... */ }
+});
 ```
 
 </details>
@@ -327,9 +345,14 @@ boolean ok = client.reconnect(); // uses stored session token
 <summary>Python</summary>
 
 ```python
-client.stop()  # or socket dies ungracefully
-# ...
-ok = client.reconnect()  # uses stored session token
+host.set_delivery_failed_callback(lambda seq: print("lost", seq))
+host.send_reliable_packet(data, 0x11, client_id)
+
+# receiving client
+def on_packet(ptype, sender, payload, seq):
+    if client.acknowledge_packet(sender, seq):
+        apply(payload)
+client.set_unhandled_packet_callback(on_packet)
 ```
 
 </details>
@@ -338,9 +361,13 @@ ok = client.reconnect()  # uses stored session token
 <summary>TypeScript</summary>
 
 ```typescript
-client.stop(); // or socket dies ungracefully
-// ...
-const ok = await client.reconnect(); // uses stored session token
+host.setDeliveryFailedCallback((seq) => console.log("lost", seq));
+host.sendReliablePacket(data, 0x11, clientId);
+
+// receiving client
+client.setUnhandledPacketCallback((type, from, payload, seq) => {
+  if (client.acknowledgePacket(from, seq)) apply(payload);
+});
 ```
 
 </details>
@@ -349,9 +376,13 @@ const ok = await client.reconnect(); // uses stored session token
 <summary>Godot</summary>
 
 ```gdscript
-client.stop()  # or socket dies ungracefully
-# ...
-var ok := client.reconnect()  # uses stored session token
+host.set_delivery_failed_callback(func(seq: int) -> void: print("lost ", seq))
+host.send_reliable_packet(data, 0x11, client_id)
+
+# receiving client
+client.set_unhandled_packet_callback(func(type: int, from: int, payload: PackedByteArray, seq: int) -> void:
+    if client.acknowledge_packet(from, seq):
+        apply(payload))
 ```
 
 </details>
@@ -360,9 +391,135 @@ var ok := client.reconnect()  # uses stored session token
 <summary>Go</summary>
 
 ```go
-client.Stop() // or socket dies ungracefully
-// ...
-ok := client.Reconnect(5) // uses stored session token, up to 5 attempts
+host.SetDeliveryFailedCallback(func(seq uint16) { log.Println("lost", seq) })
+host.SendReliablePacket(data, 0x11, clientID)
+
+// receiving client
+client.SetUnhandledPacketCallback(func(t, from uint8, payload []byte, seq uint16) {
+    if first, _ := client.AcknowledgePacket(from, seq); first {
+        apply(payload)
+    }
+})
+```
+
+</details>
+
+### 6. Reconnect after a drop
+
+The client rejoins with its stored token and keeps its client ID. `reconnect()` uses `clientMaxReconnectAttempts`, and `reconnect(n)` uses `n` attempts. A denial ends the attempts at once.
+
+<details>
+<summary>Java</summary>
+
+```java
+boolean ok = client.reconnect();
+```
+
+</details>
+
+<details>
+<summary>Python</summary>
+
+```python
+ok = client.reconnect()
+```
+
+</details>
+
+<details>
+<summary>TypeScript</summary>
+
+```typescript
+const ok = await client.reconnect();
+```
+
+</details>
+
+<details>
+<summary>Godot</summary>
+
+```gdscript
+var ok := client.reconnect()
+```
+
+</details>
+
+<details>
+<summary>Go</summary>
+
+```go
+ok := client.Reconnect(0) // 0 = ClientMaxReconnectAttempts
+```
+
+</details>
+
+## Custom Relay Packet Handling
+
+The relay needs no extra code by default. To add custom behaviour, hook in before the default handling: the hook sees every packet that passes rate limiting and returns `true` to consume it (skipping default handling) or `false` to let the relay handle it as usual. Use the relay's `send` method to reply.
+
+<details>
+<summary>Java</summary>
+
+```java
+NeonRelay relay = new NeonRelay("0.0.0.0", cfg) {
+    @Override
+    protected boolean onPacket(NeonPacket packet, SocketAddress source) throws IOException {
+        return packet.header().packetType() == 0x42; // drop this type
+    }
+};
+```
+
+</details>
+
+<details>
+<summary>Python</summary>
+
+```python
+class MyRelay(NeonRelay):
+    def on_packet(self, packet, source):
+        return packet.header.packet_type == 0x42  # drop this type
+
+relay = MyRelay("0.0.0.0", NeonConfig())
+```
+
+</details>
+
+<details>
+<summary>TypeScript</summary>
+
+```typescript
+class MyRelay extends NeonRelay {
+  protected override onPacket(packet: NeonPacket, source: Address): boolean {
+    return packet.header.packetType === 0x42; // drop this type
+  }
+}
+
+const relay = new MyRelay('0.0.0.0');
+```
+
+</details>
+
+<details>
+<summary>Godot</summary>
+
+```gdscript
+# my_relay.gd
+extends NeonRelay
+
+func _on_packet(packet: Dictionary, source: String) -> bool:
+    return packet["type"] == 0x42  # drop this type
+```
+
+</details>
+
+<details>
+<summary>Go</summary>
+
+```go
+relay, _ := qtineon.NewRelay("0.0.0.0", cfg)
+relay.SetPacketHandler(func(packet qtineon.NeonPacket, source net.UDPAddr) bool {
+	return packet.Header.PacketType == 0x42 // drop this type
+})
 ```
 
 </details>
@@ -475,7 +632,7 @@ When DTLS is not configured (the default), packets are sent in plaintext.
 <dependency>
     <groupId>com.quietterminal</groupId>
     <artifactId>qti-neon</artifactId>
-    <version>1.0.0</version>
+    <version>2.0.0</version>
 </dependency>
 ```
 
@@ -488,11 +645,8 @@ When DTLS is not configured (the default), packets are sent in plaintext.
 pip install qti-neon
 ```
 
-With DTLS support:
-
-```bash
-pip install "qti-neon[dtls]"
-```
+DTLS uses the system OpenSSL 3 (`libssl.so.3`, `libssl.3.dylib` or `libssl-3-x64.dll`); no
+extra package is needed.
 
 </details>
 
@@ -509,6 +663,8 @@ With DTLS support:
 npm install koffi
 ```
 
+`koffi` loads the system OpenSSL 3, the same libraries the Python implementation uses.
+
 </details>
 
 <details>
@@ -524,7 +680,7 @@ No package manager step is required — the implementation is pure GDScript with
 <summary>Go (go get)</summary>
 
 ```bash
-go get github.com/Quiet-Terminal-Interactive/QTINeon/go
+go get github.com/Quiet-Terminal-Interactive/QTINeon/go/v2
 ```
 
 DTLS support (`github.com/pion/dtls/v2`) is a direct dependency and requires no extra installation step.
@@ -594,17 +750,10 @@ npm run docs
 <details>
 <summary>Godot</summary>
 
-No build step — the implementation is pure GDScript. To verify the compliance scripts parse correctly:
+No build step: the implementation is pure GDScript (Godot 4.3 or newer). Run the tests headless:
 
 ```bash
-cd godot
-godot --headless --check-only --script compliance/neon_host_runner.gd
-```
-
-To run the cross-language compliance tests (requires Java and Node.js):
-
-```bash
-python3 test_compliance.py
+godot --headless --path godot -s res://tests/run_tests.gd
 ```
 
 </details>
@@ -632,6 +781,17 @@ gomarkdoc ./... --output ../docs/go/README.md
 ```
 
 </details>
+
+## Conformance
+
+Every implementation is tested against the same packet vectors (`conformance/vectors.json`).
+`conformance/behaviour.py` drives all five through the same relay, host and client scenarios over
+raw UDP, then runs every relay against every host with a client from each implementation:
+
+```bash
+mvn -q -f java/pom.xml compile && npm --prefix js-ts run build
+GODOT=/path/to/godot python3 conformance/behaviour.py
+```
 
 ## Client IDs
 

@@ -34,7 +34,7 @@ class ByteBufferPoolTest {
     void acquiredBufferIsAlwaysCleared() {
         var pool = new ByteBufferPool(64, 1, 4);
         ByteBuffer buf = pool.acquire();
-        buf.put((byte) 0xFF); // dirty the buffer
+        buf.put((byte) 0xFF);
         pool.release(buf);
         ByteBuffer reacquired = pool.acquire();
         assertEquals(0, reacquired.position());
@@ -49,7 +49,7 @@ class ByteBufferPoolTest {
         ByteBuffer b3 = pool.acquire();
         pool.release(b1);
         pool.release(b2);
-        pool.release(b3); // should be silently discarded
+        pool.release(b3);
         assertEquals(2, pool.poolSize());
     }
 

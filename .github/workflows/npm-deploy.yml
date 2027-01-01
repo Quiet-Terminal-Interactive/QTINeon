@@ -1,19 +1,14 @@
 name: Deploy to npm
 
 on:
-  issues:
-    types: [opened, labeled]
+  workflow_dispatch:
 
 jobs:
   deploy:
     name: Release to npm
     runs-on: ubuntu-latest
-    if: >
-      github.event.issue.title == 'Deploy to npm' &&
-      contains(github.event.issue.labels.*.name, 'CI')
     permissions:
       contents: write
-      issues: write
 
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +18,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '18'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Validate release secrets
@@ -50,7 +45,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - name: Comment on issue with result
+      - name: Write job summary
         if: always()
         uses: actions/github-script@v7
         with:
@@ -59,9 +54,4 @@ jobs:
             const body = success
               ? `Deployment succeeded. \`qti-neon\` has been published to npm.`
               : `Deployment failed. Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.`;
-            github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body
-            });
+            await core.summary.addRaw(body).write();

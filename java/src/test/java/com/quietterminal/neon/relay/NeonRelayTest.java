@@ -64,9 +64,8 @@ class NeonRelayTest {
 
                         host.sendPacket(NeonPacket.create(PacketType.HOST_REGISTER, (short) 0, (byte) 1, (byte) 0,
                                         new PacketPayload.HostRegister(10, 999L)), relayAddr);
-                        host.receivePacket(); 
+                        host.receivePacket();
 
-                        
                         client.sendPacket(NeonPacket.create(PacketType.CONNECT_REQUEST, (short) 1, (byte) 0, (byte) 1,
                                         new PacketPayload.ConnectRequest((byte) 1, "alice", 10, 0)), relayAddr);
 
@@ -89,17 +88,14 @@ class NeonRelayTest {
                         client.setTimeout(2000);
                         InetSocketAddress relayAddr = relay.getLocalAddress();
 
-                        
                         host.sendPacket(NeonPacket.create(PacketType.HOST_REGISTER, (short) 0, (byte) 1, (byte) 0,
                                         new PacketPayload.HostRegister(20, 777L)), relayAddr);
-                        host.receivePacket(); 
+                        host.receivePacket();
 
-                        
                         client.sendPacket(NeonPacket.create(PacketType.CONNECT_REQUEST, (short) 1, (byte) 0, (byte) 1,
                                         new PacketPayload.ConnectRequest((byte) 1, "bob", 20, 0)), relayAddr);
-                        host.receivePacket(); 
+                        host.receivePacket();
 
-                        
                         host.sendPacket(NeonPacket.create(PacketType.CONNECT_ACCEPT, (short) 2, (byte) 1, (byte) 0,
                                         new PacketPayload.ConnectAccept((byte) 2, 20, 12345L)), relayAddr);
 
@@ -129,11 +125,9 @@ class NeonRelayTest {
 
                         joinSession(host, clientA, clientB, relayAddr, 30, (byte) 2, (byte) 3);
 
-                        
                         clientA.sendPacket(NeonPacket.create(PacketType.GAME_PACKET, (short) 5, (byte) 2, (byte) 0,
                                         new PacketPayload.GamePacket(new byte[] { 1, 2, 3 })), relayAddr);
 
-                        
                         NeonSocket.ReceivedNeonPacket forHost = host.receivePacket();
                         NeonSocket.ReceivedNeonPacket forB = clientB.receivePacket();
                         assertNotNull(forHost);
@@ -157,15 +151,13 @@ class NeonRelayTest {
 
                         joinSession(host, clientA, clientB, relayAddr, 40, (byte) 2, (byte) 3);
 
-                        
                         clientA.sendPacket(NeonPacket.create(PacketType.GAME_PACKET, (short) 6, (byte) 2, (byte) 3,
                                         new PacketPayload.GamePacket(new byte[] { 9 })), relayAddr);
 
                         NeonSocket.ReceivedNeonPacket forB = clientB.receivePacket();
                         assertNotNull(forB);
 
-                        
-                        assertThrows(Exception.class, clientA::receivePacket); 
+                        assertThrows(Exception.class, clientA::receivePacket);
                 }
         }
 
@@ -183,13 +175,11 @@ class NeonRelayTest {
 
                         joinSession(host, clientA, clientB, relayAddr, 50, (byte) 2, (byte) 3);
 
-                        
                         clientA.sendPacket(
                                         NeonPacket.create(PacketType.DISCONNECT_NOTICE, (short) 0, (byte) 2, (byte) 0,
                                                         new PacketPayload.DisconnectNotice()),
                                         relayAddr);
 
-                        
                         NeonSocket.ReceivedNeonPacket noticeForHost = host.receivePacket();
                         NeonSocket.ReceivedNeonPacket noticeForB = clientB.receivePacket();
                         assertNotNull(noticeForHost);
@@ -225,12 +215,10 @@ class NeonRelayTest {
                         host.setTimeout(2000);
                         InetSocketAddress relayAddr = relay.getLocalAddress();
 
-                        
                         host.sendPacket(NeonPacket.create(PacketType.HOST_REGISTER, (short) 0, (byte) 1, (byte) 0,
                                         new PacketPayload.HostRegister(60, 1L)), relayAddr);
-                        host.receivePacket(); 
+                        host.receivePacket();
 
-                        
                         byte[] pkt = NeonPacket.create(PacketType.PING, (short) 0, (byte) 0, (byte) 1,
                                         new PacketPayload.Ping(0L)).toBytes();
                         for (int i = 0; i < 200; i++) {
@@ -248,7 +236,6 @@ class NeonRelayTest {
                 }
         }
 
-        
         private void joinSession(NeonSocket host, NeonSocket clientA, NeonSocket clientB,
                         InetSocketAddress relayAddr, int sessionId, byte idA, byte idB) throws Exception {
                 host.setBlocking(true);
@@ -258,25 +245,22 @@ class NeonRelayTest {
                 clientB.setBlocking(true);
                 clientB.setTimeout(2000);
 
-                
                 host.sendPacket(NeonPacket.create(PacketType.HOST_REGISTER, (short) 0, (byte) 1, (byte) 0,
                                 new PacketPayload.HostRegister(sessionId, 1L)), relayAddr);
-                host.receivePacket(); 
+                host.receivePacket();
 
-                
                 clientA.sendPacket(NeonPacket.create(PacketType.CONNECT_REQUEST, (short) 1, (byte) 0, (byte) 1,
                                 new PacketPayload.ConnectRequest((byte) 1, "a", sessionId, 0)), relayAddr);
-                host.receivePacket(); 
+                host.receivePacket();
                 host.sendPacket(NeonPacket.create(PacketType.CONNECT_ACCEPT, (short) 2, (byte) 1, (byte) 0,
                                 new PacketPayload.ConnectAccept(idA, sessionId, 1L)), relayAddr);
-                clientA.receivePacket(); 
+                clientA.receivePacket();
 
-                
                 clientB.sendPacket(NeonPacket.create(PacketType.CONNECT_REQUEST, (short) 3, (byte) 0, (byte) 1,
                                 new PacketPayload.ConnectRequest((byte) 1, "b", sessionId, 0)), relayAddr);
-                host.receivePacket(); 
+                host.receivePacket();
                 host.sendPacket(NeonPacket.create(PacketType.CONNECT_ACCEPT, (short) 4, (byte) 1, (byte) 0,
                                 new PacketPayload.ConnectAccept(idB, sessionId, 2L)), relayAddr);
-                clientB.receivePacket(); 
+                clientB.receivePacket();
         }
 }

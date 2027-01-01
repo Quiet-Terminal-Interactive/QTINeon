@@ -1,48 +1,40 @@
 package com.quietterminal.neon.relay;
 
+/**
+ * Per-source token bucket. The bucket holds {@code maxTokensPerSecond} tokens
+ * and is refilled to full
+ * once at least one second has passed since the last refill; each accepted
+ * packet takes one token.
+ */
 final class RateLimiter {
 
-    private static final int VIOLATION_THRESHOLD = 10;
-
-    private int tokens;
     private final int maxTokens;
+    private int tokens;
     private long lastRefillMs;
-    private int violations;
     private long lastAccessMs;
 
-    RateLimiter(int maxTokensPerSecond) {
+    RateLimiter(int maxTokensPerSecond, long now) {
         this.maxTokens = maxTokensPerSecond;
         this.tokens = maxTokensPerSecond;
-        this.lastRefillMs = System.currentTimeMillis();
-        this.lastAccessMs = this.lastRefillMs;
+        this.lastRefillMs = now;
+        this.lastAccessMs = now;
     }
 
-    synchronized boolean allowPacket() {
-        long now = System.currentTimeMillis();
+    /** Takes a token if one is available. */
+    boolean allowPacket(long now) {
         lastAccessMs = now;
-        refill(now);
+        if (now - lastRefillMs >= 1000) {
+            tokens = maxTokens;
+            lastRefillMs = now;
+        }
         if (tokens > 0) {
             tokens--;
             return true;
         }
-        violations++;
         return false;
     }
 
-    synchronized long lastAccessMs() {
+    long lastAccessMs() {
         return lastAccessMs;
-    }
-
-    boolean isThrottled() {
-        return violations > VIOLATION_THRESHOLD;
-    }
-
-    private void refill(long now) {
-        if (now - lastRefillMs >= 1000) {
-            tokens = maxTokens;
-            lastRefillMs = now;
-            if (violations > 0)
-                violations--;
-        }
     }
 }

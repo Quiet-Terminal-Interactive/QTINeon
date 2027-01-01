@@ -167,12 +167,12 @@ func TestClientSessionConfigTriggersAck(t *testing.T) {
 	relayConn := newRawTestConn(t)
 	relayAddr := relayConn.LocalAddr().(*net.UDPAddr)
 
-	var configs []SessionConfig
+	configs := &recorder[SessionConfig]{}
 	client, err := newTestClient(nil)
 	if err != nil {
 		t.Fatalf("newTestClient: %v", err)
 	}
-	client.SetSessionConfigCallback(func(sc SessionConfig) { configs = append(configs, sc) })
+	client.SetSessionConfigCallback(func(sc SessionConfig) { configs.add(sc) })
 
 	go func() {
 		_, addr, ok := recvPacketAddr(t, relayConn, 2*time.Second)
@@ -211,11 +211,11 @@ func TestClientSessionConfigTriggersAck(t *testing.T) {
 	}
 
 	time.Sleep(30 * time.Millisecond)
-	if len(configs) != 1 {
-		t.Fatalf("len(configs) = %d, want 1", len(configs))
+	if len(configs.get()) != 1 {
+		t.Fatalf("len(configs.get()) = %d, want 1", len(configs.get()))
 	}
-	if configs[0].TickRate != 60 {
-		t.Errorf("TickRate = %d, want 60", configs[0].TickRate)
+	if configs.get()[0].TickRate != 60 {
+		t.Errorf("TickRate = %d, want 60", configs.get()[0].TickRate)
 	}
 }
 
@@ -329,7 +329,7 @@ func TestClientSendPacketGameType(t *testing.T) {
 	}
 	<-done
 
-	if err := client.SendPacket([]byte{1, 2, 3}, 0x10, 0); err != nil {
+	if _, err := client.SendPacket([]byte{1, 2, 3}, 0x10, 0); err != nil {
 		t.Fatalf("SendPacket: %v", err)
 	}
 	t.Cleanup(func() { _ = client.Stop() })
@@ -359,13 +359,13 @@ func TestClientUnhandledCallbackForGamePackets(t *testing.T) {
 		packetType uint8
 		sender     uint8
 	}
-	var got []received
+	got := &recorder[received]{}
 	client, err := newTestClient(nil)
 	if err != nil {
 		t.Fatalf("newTestClient: %v", err)
 	}
-	client.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte) {
-		got = append(got, received{packetType, sender})
+	client.SetUnhandledPacketCallback(func(packetType, sender uint8, payload []byte, _ uint16) {
+		got.add(received{packetType, sender})
 	})
 
 	go func() {
@@ -387,13 +387,13 @@ func TestClientUnhandledCallbackForGamePackets(t *testing.T) {
 	t.Cleanup(func() { _ = client.Stop() })
 
 	deadline := time.Now().Add(2 * time.Second)
-	for len(got) == 0 && time.Now().Before(deadline) {
+	for len(got.get()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if len(got) < 1 {
+	if len(got.get()) < 1 {
 		t.Fatal("expected at least 1 unhandled packet callback")
 	}
-	if got[0].packetType != 0x10 {
-		t.Errorf("packetType = %#x, want 0x10", got[0].packetType)
+	if got.get()[0].packetType != 0x10 {
+		t.Errorf("packetType = %#x, want 0x10", got.get()[0].packetType)
 	}
 }

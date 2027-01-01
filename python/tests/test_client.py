@@ -169,7 +169,7 @@ class TestClientConnect:
         assert not ok
 
     def test_connect_request_fields(self, relay):
-        done = _accept_connect_in_background(relay)
+        done = _accept_connect_in_background(relay, session_id=42)
         client = _make_client(relay, name="alice")
         ok = client.connect(session_id=42, relay_address=f"127.0.0.1:{relay.address[1]}")
         done.wait(2.0)
@@ -306,7 +306,7 @@ class TestClientUnhandledCallback:
             client_ping_interval_ms=30000,
         )
         client = NeonClient("p", cfg)
-        client.set_unhandled_packet_callback(lambda pt, sid, payload: received.append((pt, sid)))
+        client.set_unhandled_packet_callback(lambda pt, sid, payload, _seq: received.append((pt, sid)))
 
         client_addr_holder: list = []
 
@@ -338,3 +338,12 @@ class TestClientUnhandledCallback:
         assert len(received) >= 1
         assert received[0][0] == 0x10
         client.stop()
+
+
+@pytest.mark.parametrize("sid", [0x80000000, -0x80000001, 1.5, True])
+def test_connect_refuses_session_id_outside_int32(sid):
+    client = NeonClient("player")
+    try:
+        assert client.connect(sid, "127.0.0.1:7777") is False
+    finally:
+        client.close()

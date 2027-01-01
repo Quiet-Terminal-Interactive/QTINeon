@@ -2,6 +2,7 @@ package com.quietterminal.neon.core;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLEngineResult;
 import javax.net.ssl.SSLEngineResult.HandshakeStatus;
 import javax.net.ssl.SSLException;
@@ -23,11 +24,15 @@ final class DtlsSession {
 
     private final SSLEngine engine;
     private volatile boolean ready = false;
+    private volatile long lastActiveMs = System.currentTimeMillis();
 
     static DtlsSession forClient(SSLContext ctx, SocketAddress peer) {
         InetSocketAddress addr = (InetSocketAddress) peer;
         SSLEngine e = ctx.createSSLEngine(addr.getHostString(), addr.getPort());
         e.setUseClientMode(true);
+        SSLParameters params = e.getSSLParameters();
+        params.setEndpointIdentificationAlgorithm("HTTPS");
+        e.setSSLParameters(params);
         return new DtlsSession(e);
     }
 
@@ -71,7 +76,13 @@ final class DtlsSession {
      * @return decrypted application plaintexts, one per application-data record,
      *         in order; empty if the datagram carried only handshake traffic
      */
+    /** Wall-clock time of the last datagram received for this session. */
+    long lastActiveMs() {
+        return lastActiveMs;
+    }
+
     List<byte[]> receive(byte[] datagram, List<byte[]> outbound) throws SSLException {
+        lastActiveMs = System.currentTimeMillis();
         ByteBuffer src = ByteBuffer.wrap(datagram);
         List<byte[]> plaintexts = new ArrayList<>(1);
         while (src.hasRemaining()) {

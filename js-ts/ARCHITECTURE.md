@@ -1,152 +1,44 @@
-# Architecture — TypeScript
+# Architecture: TypeScript
 
-This document covers the TypeScript/Node.js implementation internals. For the protocol topology, session lifecycle, and handshake sequences see [ARCHITECTURE.md](../ARCHITECTURE.md).
+This document covers how the TypeScript implementation is organised. What the relay, host and client do (lifecycle, routing, admission, reliable delivery, error handling) is specified once, for all five implementations, in the root [ARCHITECTURE.md](../ARCHITECTURE.md). The wire format is in [PROTOCOL.md](../PROTOCOL.md) and the options in [CONFIGURATION.md](CONFIGURATION.md).
 
-## Component Responsibilities
+## Layout
 
-### NeonRelay
+| File               | Contents                                                        |
+| ------------------ | --------------------------------------------------------------- |
+| `relay.ts`         | `NeonRelay`: loop, routing, pending connects and reconnects     |
+| `host.ts`          | `NeonHost`: admission, client table, reservations, keepalive    |
+| `client.ts`        | `NeonClient`: handshake, keepalive, reconnect                   |
+| `_lifecycle.ts`    | `State` and the `Lifecycle` base class with its loop helper     |
+| `_socket.ts`       | `NeonSocket`: `dgram` socket with discard rules, queue and DTLS |
+| `_protocol.ts`     | Packet and payload types; strict codec                          |
+| `_ack.ts`          | `AckTracker`, `DuplicateFilter`                                 |
+| `_registry.ts`     | `GamePacketRegistry`                                            |
+| `_session.ts`      | `SessionManager`                                                |
+| `_rate_limiter.ts` | `RateLimiter`                                                   |
+| `_config.ts`       | `NeonConfig`, validated options                                 |
+| `dtls.ts`          | `DtlsConfig`, OpenSSL 3 through `koffi` (optional)              |
+| `_log.ts`          | Logger                                                          |
 
-Routes packets by destination ID. Handles `HOST_REGISTER`, `CONNECT_REQUEST`, `CONNECT_ACCEPT`, `CONNECT_DENY`, `RECONNECT_REQUEST`, and `DISCONNECT_NOTICE` directly; all other valid packets are routed opaquely.
+`index.ts` re-exports the public API and `LIBRARY_VERSION`.
 
-- `SessionManager` — stores host and client `Address` mappings per session, keyed by `"address:port"` string
-- `RateLimiter` — per-source token-bucket rate enforcement (`Map<string, RateLimiter>`)
-- `pendingConnections` — `Map<string, PendingConnection>` of in-flight connect requests keyed by source address key
-- `pendingBySession` — `Map<number, Address[]>` FIFO queue of pending client addresses per session
-- `pendingReconnects` — `Map<string, PendingReconnect>` keyed by `"sessionId:clientId"`
+## Concurrency model
 
-When the host sends `CONNECT_DENY` for a pending connection, the relay pops the FIFO queue and forwards the deny directly to the waiting client — the client is not yet a registered session peer at that point.
+Node runs everything on one event loop, so there are no locks. The socket's `message` handler applies the discard rules and pushes accepted datagrams onto a queue. `startAndRun()` (relay, host) and `run()` (client) return promises that resolve when the component stops; each step drains the queue and does the timed work, then waits on a timer that `close()` can cut short. An application that owns its own loop calls `processPackets()` instead.
 
-### NeonHost
+Calls that wait (`start`, `connect`, `reconnect`, `close`) are `async`. Sending methods are synchronous and return the sequence number.
 
-- Assigns client IDs via a monotonically incremented `nextClientId` counter (starts at 2; host is always 1)
-- Reserves client names via a `connectedNames: Map<string, number>` — safe because Node.js is single-threaded
-- Generates cryptographically random session tokens via `crypto.randomBytes(8).readBigUInt64LE(0)`; field type is `bigint`
-- Sends `SESSION_CONFIG` reliably, tracked by `AckStateMachine`
-- Maintains `connectedClients: Map<number, string>` and `disconnectedClients: Map<number, DisconnectedClient>`
+## Packet loop
 
-### NeonClient
+Every loop step reads every queued datagram, handles each, then does its timed work: the relay evicts idle peers and expired pending entries, the host resends or fails tracked packets and pings, and the client pings and resends. It then sleeps `relayMainLoopSleepMs`, `hostProcessingLoopSleepMs` or `clientProcessingLoopSleepMs`. An exception from a callback is logged and the loop continues.
 
-- Performs an async handshake via `_waitForConnectResponse()` — a Promise that resolves on `CONNECT_ACCEPT` or `CONNECT_DENY`
-- Stores `sessionToken: bigint | null` and `clientId: number | null` for reconnect
-- Drives the packet loop via the `dgram` socket's `'packet'` event and a `setInterval` for auto-ping
-- Recreates `NeonSocket` on reconnect if the original socket is closed
-- Sends `DISCONNECT_NOTICE` on `stop()`, with a `setImmediate` deferral before `socket.close()` to allow the datagram to flush
+## Reliable delivery
 
-## Event-Driven Model
+Two shared pieces implement the reliable rules in the root ARCHITECTURE.md:
 
-Unlike the Java and Python implementations, the TypeScript implementation does **not** use a blocking processing loop or dedicated threads. Instead, all I/O is driven by Node.js's event loop:
+- **ACK tracker** (`AckTracker`): pending packets keyed by sequence, each with its destination, bytes, send time and resend count. The loop asks it each step which packets to resend and which have failed. The host keeps one tracker for `SESSION_CONFIG` (`hostAckTimeoutMs`, `hostMaxAckRetries`) and one for game packets (`reliablePacketTimeoutMs`, `reliablePacketMaxRetries`); the client keeps one for game packets.
+- **Duplicate filter** (`DuplicateFilter`): the last 1024 acknowledged sequences per sender, used by `acknowledgePacket` to report duplicates.
 
-```
-dgram 'message' event  →  NeonSocket._onRaw()  →  parsePacket()  →  emit('packet', pkt, addr)
-                                                                            │
-                                              ┌─────────────────────────────┘
-                                              ▼
-                                   NeonRelay._onPacket()
-                                   NeonHost._handlePacket()
-                                   NeonClient._handlePacket()
-```
+## DTLS
 
-Periodic tasks (ACK retransmit, auto-ping, session cleanup) are driven by `setInterval`, with `.unref()` called on each interval handle so the process does not stay alive indefinitely on behalf of the library:
-
-```ts
-// Host — ACK retransmit
-this.ackInterval = setInterval(() => this._checkPendingAcks(), config.hostProcessingLoopSleepMs);
-this.ackInterval.unref();
-
-// Client — auto-ping
-this.pingInterval = setInterval(() => this._checkAutoPing(), config.clientProcessingLoopSleepMs);
-this.pingInterval.unref();
-
-// Relay — stale session cleanup
-this.cleanupTimer = setInterval(() => this._performCleanup(), config.relayCleanupIntervalMs);
-this.cleanupTimer.unref();
-```
-
-There is no `sleep()` or blocking I/O anywhere in the implementation. Handshake waits (e.g. waiting for `CONNECT_ACCEPT` during `start()`) are implemented as Promises that resolve inside an event listener, keeping the event loop free:
-
-```ts
-private _waitForConnectResponse(timeoutMs: number): Promise<NeonPacket | null> {
-    return new Promise((resolve) => {
-        const timer = setTimeout(() => { this.socket.off('packet', handler); resolve(null); }, timeoutMs);
-        const handler = (pkt: NeonPacket) => {
-            if (isConnectAccept(pkt.payload) || isConnectDeny(pkt.payload)) {
-                clearTimeout(timer); this.socket.off('packet', handler); resolve(pkt);
-            }
-        };
-        this.socket.on('packet', handler);
-    });
-}
-```
-
-Because Node.js is single-threaded, there are no data races and no locking primitives are needed anywhere in the implementation.
-
-## DTLS Implementation
-
-DTLS is relay-terminated. Each peer (`NeonHost` or `NeonClient`) maintains a separate DTLS session with the relay via `NeonSocket`.
-
-```
-NeonClient ──── DTLS ────► NeonRelay ◄──── DTLS ──── NeonHost
-```
-
-Node.js has no built-in DTLS support and no mature DTLS npm package. The TypeScript implementation calls OpenSSL's C API directly via **koffi** (a foreign function interface for Node.js), using the same memory BIO architecture that the Python implementation uses via cffi.
-
-When DTLS is enabled (`NeonConfig.dtlsConfig !== null`):
-
-- **Relay** calls `NeonSocket.enableServerDtls(cfg)` on startup, which builds a server-side `DtlsContext` (OpenSSL `SSL_CTX*`). Inbound DTLS records (first byte `0x14–0x17` or `0x20–0x3F`) from unknown peers automatically create new per-peer `DtlsSession` instances and drive the server-side handshake.
-- **Host / Client** calls `NeonSocket.performClientHandshake(cfg, relayAddr, timeoutMs)` during `start()` / `connect()`, creating a client-side `DtlsSession` and driving the handshake via a temporary `'message'` event listener before sending `HOST_REGISTER` or `CONNECT_REQUEST`.
-- After the handshake, `NeonSocket.send()` transparently encrypts via `DtlsSession.wrap()` and `NeonSocket._handleDtls()` transparently decrypts via `DtlsSession.receive()`. Game code sees no difference.
-
-`DtlsSession` owns one OpenSSL `SSL*` object and two memory BIOs (`rbio` for inbound data, `wbio` for outbound data). The session drives the `SSL_do_handshake()` / `SSL_read()` / `SSL_write()` state machine:
-
-- `initiate()` — calls `SSL_do_handshake()`, drains `wbio` to produce the initial `ClientHello`
-- `receive(data)` — feeds data into `rbio`, calls `SSL_do_handshake()` or `SSL_read()`, drains `wbio` for outbound records
-- `wrap(plaintext)` — calls `SSL_write()`, drains `wbio` for the ciphertext record
-- `destroy()` — frees `SSL*` and both BIOs
-
-koffi is an optional peer dependency (`npm install koffi`). OpenSSL 3 (`libssl.so.3` + `libcrypto.so.3`) must be present on the system. If koffi is not installed, loading `dtls.ts` still succeeds — the error is deferred to the first `DtlsConfig.buildContext()` call.
-
-`DtlsConfig` provides factory methods:
-
-- `DtlsConfig.fromKeyStore(certFile, keyFile)` — relay server config (PEM certificate + private key)
-- `DtlsConfig.withTrustStore(caFile)` — production host/client config (trusts relay certificate)
-- `DtlsConfig.insecureTrustAll()` — development/test config (accepts any certificate)
-
-## 64-bit Integer Fields
-
-JavaScript's `number` type cannot represent all 64-bit unsigned integers. All wire-format 64-bit fields — `token`, `hostToken`, and `timestamp` — are typed as `bigint` throughout the implementation. Serialisation uses `Buffer.writeBigUInt64LE(BigInt.asUintN(64, value))` and deserialisation uses `Buffer.readBigUInt64LE()`.
-
-## Packet Processing Loop
-
-There is no explicit loop. Inbound packet processing happens synchronously inside the `dgram` `'message'` event callback. Periodic tasks are driven by `setInterval`:
-
-```
-dgram 'message' → _onRaw() → parsePacket() → emit('packet') → handler (sync)
-
-setInterval (hostProcessingLoopSleepMs)  → _checkPendingAcks()   [host]
-setInterval (clientProcessingLoopSleepMs) → _checkAutoPing()      [client]
-setInterval (relayCleanupIntervalMs)     → _performCleanup()      [relay]
-```
-
-`SESSION_CONFIG` reliability is handled by `AckStateMachine` inside `_checkPendingAcks()`. `ReliablePacketManager` is available for opt-in reliability on game packets.
-
-## Key Classes
-
-| Class / Interface       | Module          | Role                                                            |
-| ----------------------- | --------------- | --------------------------------------------------------------- |
-| `NeonRelay`             | `relay`         | Packet routing and session lifecycle                            |
-| `NeonHost`              | `host`          | Host packet handling and client lifecycle                       |
-| `NeonClient`            | `client`        | Client connect, reconnect, and packet dispatch                  |
-| `NeonSocket`            | `_socket`       | dgram wrapper with per-peer DTLS dispatch (internal)            |
-| `NeonConfig`            | `_config`       | Immutable configuration with validated defaults                 |
-| `NeonConfigOptions`     | `_config`       | Constructor interface for `NeonConfig`                          |
-| `DtlsConfig`            | `dtls`          | DTLS configuration with factory methods                         |
-| `DtlsContext`           | `dtls`          | Owns the OpenSSL `SSL_CTX*` (internal)                          |
-| `DtlsSession`           | `dtls`          | Per-peer OpenSSL `SSL*` + memory BIOs state machine (internal)  |
-| `SessionManager`        | `_session`      | Peer address map per session (relay-internal)                   |
-| `ReliablePacketManager` | `_reliable`     | Opt-in reliable delivery for game packets                       |
-| `AckStateMachine`       | `_ack`          | Reliable delivery for `SESSION_CONFIG`                          |
-| `RateLimiter`           | `_rate_limiter` | Per-source token-bucket rate limiter (relay-internal)           |
-| `GamePacketRegistry`    | `_registry`     | Registry of application-defined game packet types               |
-| `PacketType`            | `_protocol`     | Packet type enum constants                                      |
-| `NeonPacket`            | `_protocol`     | Packet parsing and serialisation (header + typed payload union) |
-| `Address`               | `_socket`       | `{ address: string; port: number }` — immutable peer address    |
+With `dtlsConfig` set, `NeonSocket` keeps one OpenSSL DTLS session per peer, loaded with `koffi` from the system `libssl.so.3` and fed through memory BIOs. The relay accepts handshakes from any new address; the host and client handshake with the relay before their first Neon packet.

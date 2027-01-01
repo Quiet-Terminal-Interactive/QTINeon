@@ -76,9 +76,9 @@ func TestHostAcceptClient(t *testing.T) {
 		cid  uint8
 		name string
 	}
-	var connected []connectedEntry
+	connected := &recorder[connectedEntry]{}
 	host.SetClientConnectCallback(func(cid uint8, name string, sessionID int32) {
-		connected = append(connected, connectedEntry{cid, name})
+		connected.add(connectedEntry{cid, name})
 	})
 
 	sendPacket(t, relayConn, NewNeonPacket(ConnectRequestType, 1, 0, 1, ConnectRequest{ClientVersion: 1, Name: "alice", SessionID: 1, GameID: 0}), hostAddr)
@@ -96,11 +96,11 @@ func TestHostAcceptClient(t *testing.T) {
 	}
 
 	time.Sleep(50 * time.Millisecond)
-	if len(connected) != 1 {
-		t.Fatalf("len(connected) = %d, want 1", len(connected))
+	if len(connected.get()) != 1 {
+		t.Fatalf("len(connected.get()) = %d, want 1", len(connected.get()))
 	}
-	if connected[0].name != "alice" {
-		t.Errorf("connected[0].name = %q, want %q", connected[0].name, "alice")
+	if connected.get()[0].name != "alice" {
+		t.Errorf("connected.get()[0].name = %q, want %q", connected.get()[0].name, "alice")
 	}
 
 	cfg, ok := recvPacket(t, relayConn, 2*time.Second)
